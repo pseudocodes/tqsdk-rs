@@ -1,90 +1,136 @@
-//! # TQSDK-RS3
-//!
-//! 天勤 DIFF 协议的 Rust 语言封装
-//!
-//! 这是一个用于连接天勤量化交易平台的 Rust SDK，支持：
-//! - 实时行情订阅（Quote, K线, Tick）
-//! - 历史数据获取
-//! - 实盘/模拟交易
-//! - DIFF 协议数据管理
-//!
-//! ## 快速开始
-//!
-//! ```no_run
-//! use tqsdk_rs::{Client, ClientConfig};
-//!
-//! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     // 创建客户端
-//!     let mut client = Client::new("username", "password", ClientConfig::default()).await?;
-//!
-//!     // 初始化行情
-//!     client.init_market().await?;
-//!
-//!     // 订阅行情
-//!     let _quote_sub = client.subscribe_quote(&["SHFE.au2602"]).await?;
-//!
-//!     Ok(())
-//! }
-//! ```
-//!
-//! ## 模块组织
-//!
-//! 模块按职责划分，公共 API 面在本文件一次性导出：
-//! 常用类型可直接从 crate 根导入（如 `tqsdk_rs::Client`），
-//! 需要更细的类型时再走模块路径（如 `tqsdk_rs::auth::TqAuth`）。
+mod auth;
+mod backtest;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+mod client;
+mod core;
+mod export;
+mod history;
+mod market;
+mod model;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+mod native;
+mod option;
+mod protocol;
+mod query;
+mod risk;
+mod sim;
+mod status;
+mod store;
+mod task;
+mod trade;
+mod transport;
 
-// 错误类型
-pub mod errors;
+pub use crate::core::{
+    BaselineSpec, DataChange, DataPulse, FlowEvent, ObservationSpec, ObservationWindow,
+    SessionSnapshot, SnapshotItem, SubscriptionSpec, TickBatch, TickRecordChange, TickStream,
+    TickStreamSpec,
+};
+pub use auth::{Access, AccessRights};
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use auth::{AuthSource, ConnectOptions, EndpointOverrides};
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use client::{
+    KlineRequest, MarketClient, MarketNotice, MarketStream, StreamSpec, TqApi, TradeClient,
+    TradeNotice, TradeStream, TradingStatusClient, TradingStatusNotice, TradingStatusStream,
+};
+pub use export::{ColumnExportSchema, ColumnOutput, ColumnRequest, ColumnTarget};
+pub use history::{
+    AlignedHistoryPage, AlignedHistoryRequest, HistoryFactor, HistoryPage, HistoryRequest,
+    HistorySlice,
+};
+pub use model::{
+    Account, AccountField, AccountId, AccountKey, AccountKind, CategoryInfo, ClientAction,
+    ClientInfo, CommandId, ConnectionEvent, ConnectionGeneration, ConnectionSource,
+    ConnectionState, ConnectionStatus, Direction, EffectKind, Error, ExchangeId, ExchangeRiskField,
+    ExchangeRiskRule, ExchangeRiskUpdate, ExtraValue, FlowSeq, FrequentCancellation,
+    FrequentCancellationRule, InstrumentClass, Kline, KlineField, KlineKey, LiveModel,
+    MultiKlineSpec, Notify, Offset, Order, OrderField, OrderId, OrderStatus, OutboundNotice,
+    OutboundStage, Position, PositionField, PositionKey, PriceType, PublishedNotify, PulseClock,
+    Quote, QuoteField, Readiness, ReconnectPolicy, Result, RiskRejection, SecretString, SelfTrade,
+    SelfTradeRule, SeriesModel, SetMember, Symbol, SymbolRiskField, SymbolRiskState, Tick,
+    TickField, TickKey, TimeCondition, Trade, TradeField, TradeId, TradePositionRatio,
+    TradePositionRatioRule, TradeStatus, TradingAccount, TradingDay, TradingStatus,
+    TradingStatusField, TradingTime, UpdateId, VolumeCondition, WaitState,
+};
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use native::AuthSession;
+pub use option::OptionClass;
+pub use query::{InstrumentInfo, OptionInfo, OptionLevels};
+pub use risk::{
+    AccOpenVolumesLimit, GuardId, OpenCountsLimit, OpenVolumesLimit, OrderGuard, OrderRateLimit,
+    RiskContext, TradeAttempt, TradeStateView,
+};
+pub use store::{
+    LiveRef, MultiChange, MultiKlineRows, MultiKlines, SeriesChange, SeriesRead, SeriesRef,
+    SeriesSnapshot, VersionRef,
+};
+pub use trade::{
+    AccountGrant, CancelOrder, LiveSet, OptionExtra, OrderPreview, OrderPreviewRequest,
+    OrderRequest, PreparedTrade, RecentNotifies, SetChange, TradeCommit, TradeLinkStatus,
+    TradeWire,
+};
 
-// 日志系统
-pub mod logger;
+pub mod component {
+    pub use crate::backtest::{BacktestPhase, BacktestSpec, BacktestStatus, BacktestStep};
+    pub use crate::core::{ClockSample, CoreDiagnostics, CoreOptions, EffectLease, TqCore};
+    pub use crate::export::{
+        ColumnDtype, ColumnLease, ColumnPlan, Continuity, ExportWindow, PreparedExports,
+        PreparedWindow,
+    };
+    pub use crate::history::RangeSet;
+    pub use crate::market::{AdjustKind, DividendTable, MetadataMode};
+    pub use crate::model::ConnectionInput;
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub use crate::native::{
+        HistoryCache, HistoryCacheFormat, HistoryCacheOptions, HttpExecutor, HttpResponse,
+        PumpOutcome, Session, SessionOptions,
+    };
+    pub use crate::task::{
+        ChaseSpec, InsertSpec, TargetPosSpec, TaskAction, TaskChannels, TaskClock, TaskError,
+        TaskId, TaskOutcome, TaskPrice, TaskReply,
+    };
+    pub use crate::transport::Outbound;
 
-// 工具函数
-pub mod utils;
+    pub mod auth {
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        pub use crate::auth::Provider;
+        pub use crate::auth::{
+            AccessReason, AccessScope, AuthAccess, AuthRequest, Endpoint, HandshakeAuth,
+            ServiceKind, UnixMillis,
+        };
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        pub use crate::native::{AuthOptions, GrantInfo, grant_info_blocking};
+    }
 
-// 数据结构
-pub mod types;
+    pub mod transport {
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        pub use crate::native::{FixtureHttpExecutor, YawcTransport};
+        pub use crate::transport::{
+            CloseReason, EffectId, FixtureAccount, FixtureNext, FixtureScript, FixtureTransport,
+            HistoryFault, HistoryResponder, Incoming, IoRequest, LinkId, Rejected, Transport,
+            TransportError, TransportErrorKind, TransportEvent, VirtualClock, WriteResult,
+        };
+    }
+    pub use crate::protocol::WirePacket;
+    pub use crate::query::{
+        ContinuousTable, DividendRecord, EdbFill, EdbTable, GraphqlRequest, HolidayTable,
+        HttpEndpoints, HttpMethod, HttpQuery, HttpRequestSpec, OptionFilter, QuerySlot, RankingRow,
+        RequestId, RequestKind, RequestState, RequestStatus, SettlementRow, SymbolFilter,
+        atm_options, cont_symbols_query_text, edb_align_daily, filter_options,
+        option_chain_query_text, option_levels, symbol_info_query_text, symbols_query_text,
+    };
+    pub mod option {
+        pub use crate::option::{
+            bs_price, delta, gamma, implied_volatility, rho, theta, vega, years_to_expiry,
+        };
+    }
 
-// 数据管理器
-pub mod datamanager;
-
-// 认证模块
-pub mod auth;
-
-// WebSocket 连接
-pub mod websocket;
-
-// Quote 订阅
-pub mod quote;
-
-// Series API
-pub mod series;
-
-// 交易会话
-pub mod trade_session;
-
-// 客户端
-pub mod client;
-
-// Polars 扩展（可选功能）
-#[cfg(feature = "polars")]
-pub mod polars_ext;
-
-// ---------------------------------------------------------------------------
-// 公共 API 面：只在这里导出一次，避免多层 re-export 清单互相漂移
-// ---------------------------------------------------------------------------
-
-pub use auth::Authenticator;
-pub use client::{Client, ClientBuilder, ClientConfig, ClientOption};
-pub use datamanager::{DataManager, DataManagerConfig};
-pub use errors::{Result, TqError};
-pub use logger::{create_logger_layer, init_logger};
-pub use quote::QuoteSubscription;
-pub use series::{SeriesAPI, SeriesSubscription};
-pub use trade_session::TradeSession;
-pub use types::*;
-pub use websocket::TqWebsocket;
-
-#[cfg(feature = "polars")]
-pub use polars_ext::{KlineBuffer, TickBuffer};
+    pub mod sim {
+        pub use crate::sim::{
+            SimAccount, SimControl, SimDayLog, SimEventCause, SimFact, SimLedger, SimMarginSet,
+            SimOrder, SimOrderEvent, SimOrderExtra, SimOrderInput, SimOutput, SimPosition,
+            SimPositionExtra, SimQuote, SimStat, SimTime, SimTrade, SimTradeExtra, SimValue,
+            in_trading_time, python_timestamp_ns, sim_stat,
+        };
+    }
+}

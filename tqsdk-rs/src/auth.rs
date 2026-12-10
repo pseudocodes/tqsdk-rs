@@ -1,433 +1,283 @@
-//! 认证模块
-//!
-//! 实现天勤账号认证和权限检查
+use std::fmt;
 
-use crate::errors::{Result, TqError};
-use async_trait::async_trait;
-// JWT 相关导入（暂时不用）
-// use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::time::Duration;
-use tracing::{debug, info};
+use crate::model::{AccountKey, Error, Result, SecretString, Symbol};
 
-/// 版本号
-pub const VERSION: &str = "3.8.1";
-/// 认证服务器地址
-pub const TQ_AUTH_URL: &str = "https://auth.shinnytech.com";
-/// 客户端 ID
-pub const CLIENT_ID: &str = "shinny_tq";
-/// 客户端密钥
-pub const CLIENT_SECRET: &str = "be30b9f4-6862-488a-99ad-21bde0400081";
-
-/// 认证器接口
-#[async_trait]
-pub trait Authenticator: Send + Sync {
-    /// 获取包含认证信息的 HTTP Header
-    fn base_header(&self) -> HeaderMap;
-
-    /// 执行登录操作
-    async fn login(&mut self) -> Result<()>;
-
-    /// 获取指定期货公司的交易服务器地址
-    async fn get_td_url(&self, broker_id: &str, account_id: &str) -> Result<BrokerInfo>;
-
-    /// 获取行情服务器地址
-    async fn get_md_url(&self, stock: bool, backtest: bool) -> Result<String>;
-
-    /// 检查是否具有指定的功能权限
-    fn has_feature(&self, feature: &str) -> bool;
-
-    /// 检查是否有查看指定合约行情数据的权限
-    fn has_md_grants(&self, symbols: &[&str]) -> Result<()>;
-
-    /// 检查是否有交易指定合约的权限
-    fn has_td_grants(&self, symbol: &str) -> Result<()>;
-
-    /// 获取认证 ID
-    fn get_auth_id(&self) -> &str;
-
-    /// 获取访问令牌
-    fn get_access_token(&self) -> &str;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ServiceKind {
+    Market,
+    Trade,
+    TradingStatus,
+    QueryHttp,
 }
 
-/// 权限信息
-#[derive(Debug, Clone, Default)]
-pub struct Grants {
-    /// 功能权限
-    pub features: HashSet<String>,
-    /// 账户权限
-    pub accounts: HashSet<String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessReason {
+    Initial,
+    Refresh,
+    Reconnect,
+    ScopeChange,
 }
 
-/// 认证响应
-///
-/// 只声明实际使用到的字段，对齐 tqsdk-python `auth.py::_request_token`
-/// （该实现仅取 access_token 与 refresh_token）。
-/// Keycloak 返回的 expires_in / token_type / scope / session_state /
-/// not-before-policy 等字段一律忽略，避免服务端调整响应结构时解析失败。
-#[derive(Debug, Deserialize)]
-struct AuthResponse {
-    access_token: String,
-    /// 目前尚未实现 refresh_token 换取流程，缺失时按空串处理
-    #[serde(default)]
-    refresh_token: String,
+#[derive(Clone, Debug, Default)]
+pub struct AccessScope {
+    pub account: Option<AccountKey>,
 }
 
-/// Access Token Claims
-///
-/// 只声明实际使用到的字段，对齐 tqsdk-python `auth.py::login`
-/// （该实现仅取 content["sub"] 与 content["grants"]）。
-/// JWT 中其余标准声明（jti/exp/iat/iss/azp/...）与用户信息
-/// （mobile/username/preferred_username/...）均不参与解析。
-#[derive(Debug, Deserialize)]
-struct AccessTokenClaims {
-    /// 用户唯一标识，对应 auth_id
-    sub: String,
-    /// 权限信息
-    grants: GrantsClaims,
+#[derive(Clone, Debug)]
+pub struct AuthRequest {
+    pub service: ServiceKind,
+    pub scope: AccessScope,
+    pub reason: AccessReason,
 }
 
-/// JWT grants 声明
-///
-/// 权限判断只依赖 features 与 accounts；otg / otg_ids / expiry_date 未被使用。
-/// 授权到期时间由 auth 服务的 get-grant/tq 接口提供，并不取自这里。
-#[derive(Debug, Deserialize)]
-struct GrantsClaims {
-    #[serde(default)]
-    features: Vec<String>,
-    #[serde(default)]
-    accounts: Vec<String>,
+#[derive(Clone, PartialEq, Eq)]
+pub struct Endpoint(String);
+
+impl std::str::FromStr for Endpoint {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let (scheme, rest) = s
+            .split_once("://")
+            .ok_or_else(|| Error::InvalidRequest(format!("地址缺少协议：{s}")))?;
+        if !matches!(scheme, "ws" | "wss" | "http" | "https") || rest.is_empty() {
+            return Err(Error::InvalidRequest(format!("不支持的地址：{s}")));
+        }
+        Ok(Self(s.to_owned()))
+    }
 }
 
-/// 期货公司信息
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BrokerInfo {
-    pub category: Vec<String>,
-    pub url: String,
-    pub broker_type: Option<String>,
-    pub smtype: Option<String>,
-    pub smconfig: Option<String>,
-    pub condition_type: Option<String>,
-    pub condition_config: Option<String>,
+impl Endpoint {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-/// 行情服务器 URL 响应
-#[derive(Debug, Deserialize)]
-struct MdUrlResponse {
-    mdurl: String,
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown = self.0.split(['?', '#']).next().unwrap_or_default();
+        write!(f, "Endpoint({shown})")
+    }
 }
 
-/// 天勤认证实现
-pub struct TqAuth {
-    username: String,
-    password: String,
-    auth_url: String,
-    access_token: String,
-    refresh_token: String,
-    auth_id: String,
-    grants: Grants,
+#[derive(Clone, Default)]
+pub struct HandshakeAuth(Vec<(String, SecretString)>);
+
+impl HandshakeAuth {
+    pub fn none() -> Self {
+        Self::default()
+    }
+    pub fn with_header(mut self, name: impl Into<String>, value: SecretString) -> Self {
+        self.0.push((name.into(), value));
+        self
+    }
+    pub fn headers(&self) -> impl Iterator<Item = (&str, &SecretString)> {
+        self.0.iter().map(|(n, v)| (n.as_str(), v))
+    }
 }
 
-impl TqAuth {
-    /// 创建新的认证器
-    pub fn new(username: String, password: String) -> Self {
-        let auth_url = std::env::var("TQ_AUTH_URL").unwrap_or_else(|_| TQ_AUTH_URL.to_string());
+impl fmt::Debug for HandshakeAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(n, _)| n))
+            .finish()
+    }
+}
 
-        TqAuth {
-            username,
-            password,
-            auth_url,
-            access_token: String::new(),
-            refresh_token: String::new(),
-            auth_id: String::new(),
-            grants: Grants::default(),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessRights {
+    Unrestricted,
+    Grants {
+        features: Vec<String>,
+        accounts: Vec<String>,
+    },
+}
+
+impl AccessRights {
+    pub fn has_feature(&self, feature: &str) -> bool {
+        match self {
+            AccessRights::Unrestricted => true,
+            AccessRights::Grants { features, .. } => features.iter().any(|f| f == feature),
+        }
+    }
+    pub fn has_account(&self, account: &str) -> bool {
+        match self {
+            AccessRights::Unrestricted => true,
+            AccessRights::Grants { accounts, .. } => accounts.iter().any(|a| a == account),
         }
     }
 
-    /// 请求 Token
-    async fn request_token(&mut self) -> Result<()> {
-        let url = format!(
-            "{}/auth/realms/shinnytech/protocol/openid-connect/token",
-            self.auth_url
-        );
-
-        let params = [
-            ("client_id", CLIENT_ID),
-            ("client_secret", CLIENT_SECRET),
-            ("username", &self.username),
-            ("password", &self.password),
-            ("grant_type", "password"),
-        ];
-
-        info!("正在请求认证 token...");
-
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(30))
-            .build()?;
-
-        let response = client
-            .post(&url)
-            .form(&params)
-            .header(USER_AGENT, format!("tqsdk-python {}", VERSION))
-            .header(ACCEPT, "application/json")
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await?;
-            debug!("Token 获取失败, Status: {}, Body: {}", status, body);
-            return Err(TqError::AuthenticationError(format!(
-                "认证失败 ({}): {}",
-                status, body
-            )));
+    pub fn check_market(&self, symbol: &Symbol) -> Result<()> {
+        if *self == AccessRights::Unrestricted {
+            return Ok(());
         }
+        let exchange = symbol.exchange_id();
+        let futures =
+            FUTURE_EXCHANGES.contains(&exchange) || ["SSWE", "KQ", "KQD"].contains(&exchange);
+        let stocks = exchange == "CSI" || STOCK_EXCHANGES.contains(&exchange);
+        let ok = (futures && self.has_feature("futr"))
+            || (stocks && self.has_feature("sec"))
+            || (LIMITED_INDEXES.contains(&symbol.as_str()) && self.has_feature("lmt_idx"));
+        let required = if futures {
+            "futr"
+        } else if stocks {
+            "sec"
+        } else {
+            "行情权限"
+        };
+        denied_unless(ok, symbol, required)
+    }
 
-        // 先取出原始报文，这样 JSON 解析失败时才有内容可以打日志
-        // （response.json() 会消费 response，失败后拿不到 body）
-        let status = response.status();
-        let body = response.text().await?;
+    pub fn check_trade(&self, symbol: &Symbol) -> Result<()> {
+        if *self == AccessRights::Unrestricted {
+            return Ok(());
+        }
+        let exchange = symbol.exchange_id();
+        let stocks = STOCK_EXCHANGES.contains(&exchange);
+        let futures = FUTURE_EXCHANGES.contains(&exchange) || exchange == "KQ";
+        let ok = (stocks && self.has_feature("sec")) || (futures && self.has_feature("futr"));
+        let required = if stocks {
+            "sec"
+        } else if futures {
+            "futr"
+        } else {
+            "交易权限"
+        };
+        denied_unless(ok, symbol, required)
+    }
+}
 
-        let auth_resp: AuthResponse = serde_json::from_str(&body).map_err(|e| {
-            debug!(
-                "Token 响应 JSON 解析失败: {}, Status: {}, Body({} bytes): {}",
-                e,
-                status,
-                body.len(),
-                body
-            );
-            TqError::JsonError(format!("解析认证响应失败: {}", e))
-        })?;
-        self.access_token = auth_resp.access_token;
-        self.refresh_token = auth_resp.refresh_token;
-
-        debug!("Token 获取成功");
+fn denied_unless(ok: bool, symbol: &Symbol, required: &str) -> Result<()> {
+    if ok {
         Ok(())
-    }
-
-    /// 解析 JWT Token
-    fn parse_token(&mut self) -> Result<()> {
-        // 解析 JWT（不验证签名，因为我们信任天勤服务器）
-        use jsonwebtoken::dangerous::insecure_decode;
-        // 这里我们使用不验证签名的方式解析
-        let token_data =
-            insecure_decode::<AccessTokenClaims>(&self.access_token).inspect_err(|e| {
-                debug!(
-                    "JWT 解析失败: {}, User: {}, 段数: {}, token({} bytes): {}",
-                    e,
-                    self.username,
-                    self.access_token.split('.').count(),
-                    self.access_token.len(),
-                    self.access_token
-                );
-            })?;
-
-        let claims = token_data.claims;
-        self.auth_id = claims.sub;
-
-        // 提取权限
-        for feature in claims.grants.features {
-            self.grants.features.insert(feature);
-        }
-
-        for account in claims.grants.accounts {
-            self.grants.accounts.insert(account);
-        }
-
-        debug!(
-            "权限解析完成: {} 个功能, {} 个账户",
-            self.grants.features.len(),
-            self.grants.accounts.len()
-        );
-
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl Authenticator for TqAuth {
-    fn base_header(&self) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static("tqsdk-python 3.8.1"));
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        if !self.access_token.is_empty() {
-            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", self.access_token)) {
-                headers.insert(AUTHORIZATION, value);
-            }
-        }
-        headers
-    }
-
-    async fn login(&mut self) -> Result<()> {
-        self.request_token().await?;
-        self.parse_token()?;
-        info!(
-            "TqAuth 登录成功, User: {},  AuthId: {}",
-            self.username, self.auth_id
-        );
-        Ok(())
-    }
-
-    async fn get_td_url(&self, broker_id: &str, account_id: &str) -> Result<BrokerInfo> {
-        let url = format!("https://files.shinnytech.com/{}.json", broker_id);
-
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(30))
-            .build()?;
-
-        let response = client
-            .get(&url)
-            .query(&[("account_id", account_id), ("auth", &self.username)])
-            .headers(self.base_header())
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(TqError::ConfigError(format!(
-                "不支持该期货公司: {}",
-                broker_id
-            )));
-        }
-
-        let broker_infos: std::collections::HashMap<String, BrokerInfo> = response.json().await?;
-
-        broker_infos.get(broker_id).cloned().ok_or_else(|| {
-            TqError::ConfigError(format!("该期货公司 {} 暂不支持 TqSdk 登录", broker_id))
+    } else {
+        Err(Error::PermissionDenied {
+            target: symbol.as_str().to_owned(),
+            required: required.to_owned(),
         })
     }
+}
 
-    async fn get_md_url(&self, stock: bool, backtest: bool) -> Result<String> {
-        let url = format!(
-            "https://api.shinnytech.com/ns?stock={}&backtest={}",
-            stock, backtest
-        );
+const FUTURE_EXCHANGES: [&str; 6] = ["CFFEX", "SHFE", "DCE", "CZCE", "INE", "GFEX"];
+const STOCK_EXCHANGES: [&str; 2] = ["SSE", "SZSE"];
+const LIMITED_INDEXES: [&str; 4] = ["SSE.000016", "SSE.000300", "SSE.000905", "SSE.000852"];
 
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(30))
-            .build()?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnixMillis(pub i64);
 
-        let response = client.get(&url).headers(self.base_header()).send().await?;
+#[derive(Clone, Debug)]
+pub struct AuthAccess {
+    pub endpoint: Endpoint,
+    pub handshake: HandshakeAuth,
+    pub expires_at: Option<UnixMillis>,
+    pub rights: AccessRights,
+}
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await?;
-            return Err(TqError::NetworkError(format!(
-                "获取行情服务器地址失败 ({}): {}",
-                status, body
-            )));
+impl AuthAccess {
+    pub fn anonymous(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            handshake: HandshakeAuth::none(),
+            expires_at: None,
+            rights: AccessRights::Unrestricted,
         }
-
-        let md_url_resp: MdUrlResponse = response.json().await?;
-        Ok(md_url_resp.mdurl)
-    }
-
-    fn has_feature(&self, feature: &str) -> bool {
-        self.grants.features.contains(feature)
-    }
-
-    fn has_md_grants(&self, symbols: &[&str]) -> Result<()> {
-        for symbol in symbols {
-            let prefix = symbol.split('.').next().unwrap_or("");
-
-            // 检查期货、现货、KQ、KQD 交易所
-            if matches!(
-                prefix,
-                "CFFEX" | "SHFE" | "DCE" | "CZCE" | "INE" | "GFEX" | "SSWE" | "KQ" | "KQD"
-            ) {
-                if !self.has_feature("futr") {
-                    return Err(TqError::permission_denied_futures());
-                }
-                continue;
-            }
-
-            // 检查股票交易所
-            if prefix == "CSI" || matches!(prefix, "SSE" | "SZSE") {
-                if !self.has_feature("sec") {
-                    return Err(TqError::permission_denied_stocks());
-                }
-                continue;
-            }
-
-            // 检查限制指数
-            if matches!(
-                *symbol,
-                "SSE.000016" | "SSE.000300" | "SSE.000905" | "SSE.000852"
-            ) {
-                if !self.has_feature("lmt_idx") {
-                    return Err(TqError::PermissionDenied(format!(
-                        "您的账户不支持查看 {} 的行情数据",
-                        symbol
-                    )));
-                }
-                continue;
-            }
-
-            // 未知交易所
-            return Err(TqError::PermissionDenied(format!(
-                "不支持的合约: {}",
-                symbol
-            )));
-        }
-
-        Ok(())
-    }
-
-    fn has_td_grants(&self, symbol: &str) -> Result<()> {
-        let prefix = symbol.split('.').next().unwrap_or("");
-
-        // 检查期货、现货、KQ、KQD 交易所
-        if matches!(
-            prefix,
-            "CFFEX" | "SHFE" | "DCE" | "CZCE" | "INE" | "GFEX" | "SSWE" | "KQ" | "KQD"
-        ) {
-            if self.has_feature("futr") {
-                return Ok(());
-            }
-            return Err(TqError::PermissionDenied(format!(
-                "您的账户不支持交易 {}",
-                symbol
-            )));
-        }
-
-        // 检查股票交易所
-        if prefix == "CSI" || matches!(prefix, "SSE" | "SZSE") {
-            if self.has_feature("sec") {
-                return Ok(());
-            }
-            return Err(TqError::PermissionDenied(format!(
-                "您的账户不支持交易 {}",
-                symbol
-            )));
-        }
-
-        Err(TqError::PermissionDenied(format!(
-            "不支持的合约: {}",
-            symbol
-        )))
-    }
-
-    fn get_auth_id(&self) -> &str {
-        &self.auth_id
-    }
-
-    fn get_access_token(&self) -> &str {
-        &self.access_token
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Clone)]
+pub enum Access {
+    UserPassword {
+        user: String,
+        password: SecretString,
+    },
+    Token(SecretString),
+}
 
-    #[test]
-    fn test_tq_auth_creation() {
-        let auth = TqAuth::new("test_user".to_string(), "test_pass".to_string());
-        assert_eq!(auth.username, "test_user");
-        assert_eq!(auth.password, "test_pass");
+impl fmt::Debug for Access {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Access::UserPassword { user, .. } => f
+                .debug_struct("UserPassword")
+                .field("user", user)
+                .finish_non_exhaustive(),
+            Access::Token(_) => f.write_str("Token(..)"),
+        }
+    }
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use native_auth::*;
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+mod native_auth {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{AuthAccess, AuthRequest, Endpoint};
+    use crate::Access;
+    use crate::model::{ReconnectPolicy, Result};
+    use crate::native::AuthSession;
+
+    type AuthFuture = Pin<Box<dyn Future<Output = Result<AuthAccess>> + Send + 'static>>;
+
+    #[derive(Clone)]
+    pub struct Provider {
+        authorize: Arc<dyn Fn(AuthRequest) -> AuthFuture + Send + Sync>,
+    }
+
+    impl Provider {
+        pub fn new<F, Fut>(f: F) -> Self
+        where
+            F: Fn(AuthRequest) -> Fut + Send + Sync + 'static,
+            Fut: Future<Output = Result<AuthAccess>> + Send + 'static,
+        {
+            Self {
+                authorize: Arc::new(move |request| Box::pin(f(request))),
+            }
+        }
+
+        pub fn authorize(&self, request: AuthRequest) -> AuthFuture {
+            (self.authorize)(request)
+        }
+    }
+
+    impl std::fmt::Debug for Provider {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Provider(..)")
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum AuthSource {
+        Login(Access),
+        Existing(AuthSession),
+        Provider(Provider),
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct EndpointOverrides {
+        pub market: Option<Endpoint>,
+        pub trading: Option<Endpoint>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct ConnectOptions {
+        pub auth: AuthSource,
+        pub endpoints: EndpointOverrides,
+        pub reconnect: ReconnectPolicy,
+        pub connect_timeout: Duration,
+    }
+
+    impl ConnectOptions {
+        pub fn new(auth: AuthSource) -> Self {
+            Self {
+                auth,
+                endpoints: EndpointOverrides::default(),
+                reconnect: ReconnectPolicy::default(),
+                connect_timeout: Duration::from_secs(60),
+            }
+        }
     }
 }

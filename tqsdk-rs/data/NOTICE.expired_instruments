@@ -1,0 +1,15 @@
+内置下市合约表（expired_instruments.bin）
+
+本文件从天勤量化 tqsdk-python 3.10.4
+（commit cde7f57e796232b4ed32c35f5689092999e456f7）随包分发的 tqsdk/expired_quotes.json.lzma
+与 tqsdk/utils.py 的 night_trading_table 转换而来，内容未作修改，只改变了存放格式。
+
+原始数据的版权归 Shinnytech（信易科技）所有，按 Apache License 2.0 分发：
+  Copyright (c) Shinnytech
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+  Unless required by applicable law or agreed to in writing, software distributed under the License is
+  distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+合约数：14246；字段：ins_class、instrument_id、exchange_id、margin、commission、price_tick、price_decs、volume_multiple、max_limit_order_volume、max_market_order_volume、min_limit_order_volume、min_market_order_volume、underlying_symbol、strike_price、expired、trading_time、expire_datetime、delivery_month、delivery_year、option_class、product_id；SHA-256：f8aee7a399bc2d620e56c1d6d84328e9233d44de5f93be4c5f5aa13d368f7b71

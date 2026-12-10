@@ -1,80 +1,67 @@
 [package]
 name = "tqsdk-rs"
-version = "0.1.3"
-edition = "2021"
+version = "0.3.0"
 authors = ["pseudocodes@gmail.com"]
-description = "天勤 TQSDK Rust 封装提供获取 TQSDK 行情, K 线数据以及实盘交易接口"
-license = "Apache-2.0"
 repository = "https://github.com/pseudocodes/tqsdk-rs"
 keywords = ["tqsdk", "tqsdk-rs", "shinnytech", "quant", "trader"]
 categories = ["api-bindings", "finance"]
-# 打包时排除的文件（gitignore 风格 glob，相对于本 crate 目录）
-exclude = [
-    "logs/",
-    "*.log",
-    "examples/**/*.json", # 含真实 token/账户信息的调试样本，不应发布
-]
+edition = "2024"
+license = "Apache-2.0"
+description = "天勤 SDK 的可移植 Rust 核心"
 
-[dependencies]
-# WebSocket - yawc 必须使用
-yawc = { version = "0.3.3", features = ["zlib"] }
-
-reqwest = { version = "0.12.28", features = [
-    "json",
-    "gzip",
-    "brotli",
-    "stream",
-] } # HTTP Client - 需要 gzip, br, stream
-
-# 异步运行时
-tokio = { version = "1.48.0", features = ["full"] }
-tokio-stream = "0.1.17"
-async-stream = "0.3.6"
-async-channel = "2.3.1"
-futures = "0.3.31"
-
-# Async trait
-async-trait = "0.1.89"
-
-# JSON
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.145"
-
-# JWT
-jsonwebtoken = { version = "10.2.0", features = ["rust_crypto"] }
-
-# 日志
-tracing = "0.1.41"
-tracing-subscriber = { version = "0.3.20", features = [
-    "env-filter",
-    "fmt",
-    "ansi",
-    "local-time",
-] }
-
-# 错误处理
-thiserror = "2.0.17"
-
-# 时间
-chrono = { version = "0.4.42", features = ["serde"] }
-
-# 其他
-uuid = { version = "1.18.1", features = ["v4", "serde"] }
-url = "2.5.7"
-
-# Polars - 数据分析
-polars = { version = "0.44.2", features = [
-    "lazy",
-    "dtype-datetime",
-], optional = true }
+[lib]
+name = "tqsdk_rs"
 
 [features]
-default = []
-polars = ["dep:polars"]
+default = ["native"]
+native = ["dep:tokio", "dep:yawc", "dep:reqwest", "dep:base64", "dep:futures-sink", "dep:futures-core"]
 
-[dev-dependencies]
-tokio-test = "0.4.4"
-tracing-appender = "0.2"
+[dependencies]
+arc-swap = "1.9.5"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value"] }
+thiserror = "2.0.21"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
-# examples/ 下的 *.rs 由 cargo 自动发现，无需手写 [[example]]
-# 运行：cargo run --example quote
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1.54.1", optional = true, default-features = false, features = ["rt", "net", "time", "sync", "io-util"] }
+yawc = { version = "0.5.0", optional = true }
+reqwest = { version = "0.12.28", optional = true, default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
+base64 = { version = "0.23.1", optional = true }
+futures-sink = { version = "0.3.34", optional = true }
+futures-core = { version = "0.3.34", optional = true }
+
+[lints.clippy]
+collapsible_if = "allow"
+
+[[example]]
+name = "backtest"
+required-features = ["native"]
+
+[[example]]
+name = "history"
+required-features = ["native"]
+
+[[example]]
+name = "kline"
+required-features = ["native"]
+
+[[example]]
+name = "market_client"
+required-features = ["native"]
+
+[[example]]
+name = "query"
+required-features = ["native"]
+
+[[example]]
+name = "quote"
+required-features = ["native"]
+
+[[example]]
+name = "sim_trade"
+required-features = ["native"]
+
+[[example]]
+name = "trade"
+required-features = ["native"]
