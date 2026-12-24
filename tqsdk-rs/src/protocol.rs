@@ -503,10 +503,11 @@ pub(crate) mod wire {
         Ok(())
     }
     pub(crate) fn offset_leg2(out: &mut Option<Offset>, node: &Node<'_>, name: &str) -> Result<()> {
-        *out = if node.as_str() == Some("") {
-            None
-        } else {
-            Some(lookup(OFFSET, node, name)?)
+        // 普通委托没有第二腿，柜台网关写作空串或 0。
+        *out = match node {
+            Node::Int(0) | Node::UInt(0) => None,
+            Node::Str(text) if text.is_empty() => None,
+            _ => Some(lookup(OFFSET, node, name)?),
         };
         Ok(())
     }
