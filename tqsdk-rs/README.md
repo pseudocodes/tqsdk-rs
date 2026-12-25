@@ -1,6 +1,6 @@
 # tqsdk-rs
 
-天勤量化（TqSdk）的 Rust SDK：行情、历史数据、合约查询、交易与回测。业务行为以 [tqsdk-python](https://github.com/shinnytech/tqsdk-python) 3.10.4 为基准。
+天勤量化（TqSdk）的 Rust SDK：行情、历史数据、合约查询、交易与回测。业务行为以 [tqsdk-python](https://github.com/shinnytech/tqsdk-python) 3.10.6 为基准。
 
 [![Crates.io](https://img.shields.io/crates/v/tqsdk-rs.svg)](https://crates.io/crates/tqsdk-rs)
 [![Documentation](https://docs.rs/tqsdk-rs/badge.svg)](https://docs.rs/tqsdk-rs)
@@ -114,9 +114,15 @@ while let Some(notice) = events.next_event().await? {
 - 去掉了耗时随累计委托数线性增长的读取。
 - 目标持仓与追单任务的状态机放进了核心。
 
-## tqsdk-rs-pyo3（即将发布）
+## tqsdk-rs-pyo3
 
-这是基于同一个 Rust 核心的 Python 包 `tqsdk-rs`，接口与行为对标 tqsdk-python 3.10.4，面向已有的 Python 策略。用它运行上面的教程回测，写法与原版相同，只是改从 `tqsdk_rs` 导入：
+[tqsdk-rs-pyo3](https://github.com/pseudocodes/tqsdk-rs-pyo3) 是基于同一个 Rust 核心的 Python 包，已发布到 [PyPI](https://pypi.org/project/tqsdk-rs/)，分发名为 `tqsdk-rs`，导入名为 `tqsdk_rs`。接口与行为对标 tqsdk-python 3.10.4，面向已有的 Python 策略。支持的平台与 Python 版本见项目的 README。
+
+```sh
+python -m pip install tqsdk-rs
+```
+
+用它运行上面的教程回测，写法与原版相同，只是改从 `tqsdk_rs` 导入：
 
 ```python
 import os
