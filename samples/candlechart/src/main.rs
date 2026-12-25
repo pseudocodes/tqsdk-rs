@@ -1,92 +1,249 @@
-//! 在终端里画 K 线图：燃料油主连的 1 分钟 K 线，行情更新时重画，Ctrl-C 退出。
+//! 在终端里画 K 线图：燃料油主连的 1 分钟 K 线，带 CRT 扫描线和辉光，行情更新时重画。
+//!
+//! 每一帧先排成字符网格，再画成像素、加上辉光和扫描线，编码成 PNG 交给终端显示。
+//! 需要支持图片的终端：iTerm2、kitty、Ghostty、WezTerm，或打开了
+//! `terminal.integrated.enableImages` 的 VS Code / Kiro 终端。不要经过 tmux 或 screen。
+//!
+//! 按 `]` 增强辉光、`[` 减弱，`q` 或 Ctrl-C 退出。标准输出不是终端时，
+//! 收到数据后输出一张 PNG 静帧就退出：`cargo run --release -p candlechart > chart.png`。
 //!
 //! 运行：`TQ_AUTH_USER=… TQ_AUTH_PASS=… cargo run --release -p candlechart`
-use std::io::Write;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+mod chart;
+#[cfg(unix)]
+mod crt;
+#[cfg(unix)]
+mod font;
+#[cfg(unix)]
+mod png;
+#[cfg(unix)]
+mod term;
 
-use cli_candlestick_chart::{Candle, Chart};
-use tqsdk_rs::*;
-
-const SYMBOL: &str = "KQ.m@SHFE.fu";
-const WIDTH: usize = 200;
-/// 终端渲染远比一次行情更新慢，两次重画之间至少隔这么久。
-const MIN_REDRAW_INTERVAL: Duration = Duration::from_millis(200);
-
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let user = std::env::var("TQ_AUTH_USER").expect("需要环境变量 TQ_AUTH_USER");
-    let password = std::env::var("TQ_AUTH_PASS").expect("需要环境变量 TQ_AUTH_PASS");
-    let access = Access::UserPassword {
-        user,
-        password: SecretString::new(password),
-    };
-    let mut api = TqApi::connect(ConnectOptions::new(AuthSource::Login(access)), vec![]).await?;
-    let klines = api.get_kline_serial(Symbol::new(SYMBOL)?, Duration::from_secs(60), WIDTH)?;
-
-    enter_alt_screen();
-    let result = run(&mut api, &klines).await;
-    leave_alt_screen();
-    api.close().await?;
-    result
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("candlechart 只支持 Unix 终端（iTerm2、kitty、Ghostty、WezTerm 等）");
 }
 
-async fn run(api: &mut TqApi, klines: &SeriesRef<Kline>) -> Result<()> {
-    let mut dirty = false;
-    let mut last_draw: Option<Instant> = None;
-    loop {
-        // 有没画出来的变化时，最多等到下一次允许重画的时刻。
-        let deadline =
-            dirty.then(|| last_draw.map_or_else(Instant::now, |t| t + MIN_REDRAW_INTERVAL));
-        let pulse = tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-            pulse = api.wait_update(deadline) => pulse?,
+#[cfg(unix)]
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> tqsdk_rs::Result<()> {
+    app::main().await
+}
+
+#[cfg(unix)]
+mod app {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use tokio::signal::unix::{SignalKind, signal};
+    use tqsdk_rs::*;
+
+    use crate::chart::{BEIJING, Bar, Grid, Labels};
+    use crate::crt::{self, Cell};
+    use crate::{png, term};
+
+    const SYMBOL: &str = "KQ.m@SHFE.fu";
+    const PERIOD: Duration = Duration::from_secs(60);
+    const PERIOD_LABEL: &str = "1m";
+    const CAPTION: &str = "1 MINUTE BARS";
+    const WIDTH: usize = 200;
+    /// 编码和传输一帧 PNG 远比一次行情更新慢，两次重画之间至少隔这么久。
+    const MIN_REDRAW_INTERVAL: Duration = Duration::from_millis(200);
+    /// 静帧的网格大小，导出为 1260 × 504 像素。
+    const STILL_SIZE: (usize, usize) = (140, 28);
+    /// 静帧模式收到第一批数据后再等这么久，让历史 K 线收齐。
+    const STILL_SETTLE: Duration = Duration::from_secs(1);
+    const GLOW_STEP: f64 = 0.25;
+    const MAX_GLOW: f64 = 3.0;
+
+    pub async fn main() -> Result<()> {
+        let user = std::env::var("TQ_AUTH_USER").expect("需要环境变量 TQ_AUTH_USER");
+        let password = std::env::var("TQ_AUTH_PASS").expect("需要环境变量 TQ_AUTH_PASS");
+        let access = Access::UserPassword {
+            user,
+            password: SecretString::new(password),
         };
-        dirty |= pulse.series_change(klines).is_some();
-        if dirty && last_draw.is_none_or(|t| t.elapsed() >= MIN_REDRAW_INTERVAL) {
-            let candles = klines.with_columns(|view| {
-                (0..view.len())
-                    .filter_map(|i| view.row(i))
-                    .map(|k| {
-                        Candle::new(
-                            k.open,
-                            k.high,
-                            k.low,
-                            k.close,
-                            Some(k.volume as f64),
-                            Some(k.datetime_ns / 1_000_000_000),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })?;
-            if !candles.is_empty() {
-                draw(&candles);
+        let mut api =
+            TqApi::connect(ConnectOptions::new(AuthSource::Login(access)), vec![]).await?;
+        let klines = api.get_kline_serial(Symbol::new(SYMBOL)?, PERIOD, WIDTH)?;
+
+        let result = if term::stdout_is_tty() {
+            let mut screen = term::Screen::new();
+            screen.enter();
+            let raw = term::RawMode::enable();
+            let result = run(&mut api, &klines, &mut screen).await;
+            drop(raw);
+            screen.leave();
+            result
+        } else {
+            still(&mut api, &klines).await
+        };
+        api.close().await?;
+        result
+    }
+
+    enum Event {
+        Update(DataPulse),
+        Redraw,
+        Quit,
+    }
+
+    async fn run(
+        api: &mut TqApi,
+        klines: &SeriesRef<Kline>,
+        screen: &mut term::Screen,
+    ) -> Result<()> {
+        let mut painter = Painter::default();
+        let mut keys = term::keys();
+        let mut resized = signal(SignalKind::window_change()).expect("监听窗口大小变化");
+        let mut dirty = true;
+        let mut last_draw: Option<Instant> = None;
+        let mut last_size = None;
+        loop {
+            // 有没画出来的变化时，最多等到下一次允许重画的时刻。
+            let deadline =
+                dirty.then(|| last_draw.map_or_else(Instant::now, |t| t + MIN_REDRAW_INTERVAL));
+            // wait_update 被别的分支打断时可能丢掉一次通知，所以按键和缩放都直接标记重画，
+            // 重画时读的是最新数据。
+            let event = tokio::select! {
+                _ = tokio::signal::ctrl_c() => Event::Quit,
+                _ = resized.recv() => Event::Redraw,
+                Some(bytes) = keys.recv() => match painter.key(&bytes) {
+                    Some(true) => Event::Redraw,
+                    Some(false) => Event::Quit,
+                    None => continue,
+                },
+                pulse = api.wait_update(deadline) => Event::Update(pulse?),
+            };
+            match event {
+                Event::Quit => return Ok(()),
+                Event::Redraw => dirty = true,
+                Event::Update(pulse) => dirty |= pulse.series_change(klines).is_some(),
             }
-            last_draw = Some(Instant::now());
-            dirty = false;
+            if dirty && last_draw.is_none_or(|t| t.elapsed() >= MIN_REDRAW_INTERVAL) {
+                let (cols, rows) = term::size().unwrap_or((100, 30));
+                // 留出最后一行给光标，图片不会把屏幕顶上去。
+                let rows = rows.saturating_sub(1).max(1);
+                let (grid_cols, grid_rows) = term::fit(cols, rows);
+                if last_size.replace((cols, rows)) != Some((cols, rows)) {
+                    // 窗口变了而网格没变时，图片仍要按新尺寸重新放置。
+                    painter.previous.clear();
+                }
+                let bars = read_bars(klines)?;
+                if painter.paint(&bars, grid_cols, grid_rows, false) {
+                    screen.present(&painter.png, cols, rows);
+                }
+                last_draw = Some(Instant::now());
+                dirty = false;
+            }
         }
     }
-}
 
-fn draw(candles: &[Candle]) {
-    let mut chart = Chart::new(candles);
-    chart.set_name(SYMBOL.to_string());
-    chart.set_bear_color(1, 205, 254);
-    chart.set_bull_color(255, 107, 153);
-    chart.set_vol_bear_color(1, 205, 254);
-    chart.set_vol_bull_color(255, 107, 153);
-    chart.set_volume_pane_enabled(true);
-    print!("\x1b[H"); // 回到左上角覆盖上一帧，而不是向下追加
-    chart.draw();
-    print!("\x1b[J"); // 擦掉上一帧可能更长的尾部
-    let _ = std::io::stdout().flush();
-}
+    async fn still(api: &mut TqApi, klines: &SeriesRef<Kline>) -> Result<()> {
+        let mut first_data: Option<Instant> = None;
+        loop {
+            let deadline = first_data.map(|t| t + STILL_SETTLE);
+            api.wait_update(deadline).await?;
+            if first_data.is_none() && !read_bars(klines)?.is_empty() {
+                first_data = Some(Instant::now());
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+        }
+        let mut painter = Painter::default();
+        let (cols, rows) = STILL_SIZE;
+        painter.paint(&read_bars(klines)?, cols, rows, true);
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        out.write_all(&painter.png)
+            .and_then(|_| out.flush())
+            .expect("写出 PNG");
+        Ok(())
+    }
 
-fn enter_alt_screen() {
-    print!("\x1b[?1049h\x1b[?25l");
-    let _ = std::io::stdout().flush();
-}
+    fn read_bars(klines: &SeriesRef<Kline>) -> Result<Vec<Bar>> {
+        klines.with_columns(|view| {
+            (0..view.len())
+                .filter_map(|i| view.row(i))
+                .filter(|k| {
+                    [k.open, k.high, k.low, k.close]
+                        .iter()
+                        .all(|v| v.is_finite())
+                })
+                .map(|k| Bar {
+                    datetime_ns: k.datetime_ns,
+                    open: k.open,
+                    high: k.high,
+                    low: k.low,
+                    close: k.close,
+                    volume: k.volume,
+                })
+                .collect()
+        })
+    }
 
-fn leave_alt_screen() {
-    print!("\x1b[?25h\x1b[?1049l");
-    let _ = std::io::stdout().flush();
+    /// 网格排版、CRT 渲染和 PNG 编码，跨帧复用缓冲区。
+    #[derive(Default)]
+    struct Painter {
+        renderer: crt::Renderer,
+        png: Vec<u8>,
+        previous: Vec<Cell>,
+        previous_cols: usize,
+    }
+
+    impl Painter {
+        /// 处理一次读到的按键：`Some(true)` 要重画，`Some(false)` 要退出，`None` 忽略。
+        fn key(&mut self, bytes: &[u8]) -> Option<bool> {
+            // 方向键等转义序列以 ESC 开头，整块丢掉，免得里面的 '[' 被当成调辉光。
+            match bytes {
+                [27] => return Some(false),
+                [27, ..] => return None,
+                _ => {}
+            }
+            let mut redraw = false;
+            for &b in bytes {
+                let delta = match b {
+                    b'q' | b'Q' => return Some(false),
+                    b'[' => -GLOW_STEP,
+                    b']' => GLOW_STEP,
+                    _ => continue,
+                };
+                let glow = (self.renderer.glow + delta).clamp(0.0, MAX_GLOW);
+                if glow != self.renderer.glow {
+                    self.renderer.glow = glow;
+                    // 窄屏上不显示辉光数值，网格不变也要重新渲染。
+                    self.previous.clear();
+                    redraw = true;
+                }
+            }
+            redraw.then_some(true)
+        }
+
+        /// 排版并渲染一帧到 `self.png`。网格和上一帧完全相同时跳过，返回 false。
+        fn paint(&mut self, bars: &[Bar], cols: usize, rows: usize, still: bool) -> bool {
+            let mut grid = Grid::new(cols, rows);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            grid.draw(
+                bars,
+                &Labels {
+                    symbol: SYMBOL,
+                    period: PERIOD_LABEL,
+                    caption: CAPTION,
+                    clock: now + BEIJING,
+                    glow: self.renderer.glow,
+                    still,
+                },
+            );
+            if cols == self.previous_cols && grid.cells == self.previous {
+                return false;
+            }
+            let (pix, w, h) = self.renderer.render(&grid.cells, cols);
+            png::encode_rgb(&mut self.png, pix, w, h);
+            self.previous = grid.cells;
+            self.previous_cols = cols;
+            true
+        }
+    }
 }

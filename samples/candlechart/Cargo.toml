@@ -4,8 +4,11 @@ version = "0.1.0"
 edition = "2024"
 # 示例 crate，不发布到 crates.io（否则 workspace 级 cargo publish 会校验它的 path 依赖）
 publish = false
-
 [dependencies]
 tqsdk-rs = { path = "../../tqsdk-rs" }
-tokio = { version = "1.54.1", features = ["macros", "rt", "signal"] }
-cli-candlestick-chart = "0.4.1"
+tokio = { version = "1.54.1", features = ["macros", "rt", "signal", "sync"] }
+base64 = "0.22"
+crc32fast = "1.5"
+flate2 = "1.1"
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
