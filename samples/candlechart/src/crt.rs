@@ -173,6 +173,29 @@ impl Renderer {
     }
 }
 
+/// 把 `w × h` 的 RGB 帧按整数倍 `scale` 最近邻放大，放在 `out_w × out_h` 画布的左上角，
+/// 多出来的边用 `fill` 填满。结果写进 `out`。
+pub fn upscale(
+    out: &mut Vec<u8>,
+    src: &[u8],
+    (w, h): (usize, usize),
+    scale: usize,
+    (out_w, out_h): (usize, usize),
+    fill: u8,
+) {
+    out.clear();
+    out.resize(out_w * out_h * 3, fill);
+    let row_bytes = out_w * 3;
+    let copy_w = (w * scale).min(out_w);
+    for y in 0..(h * scale).min(out_h) {
+        let src_row = &src[y / scale * w * 3..][..w * 3];
+        let dst = &mut out[y * row_bytes..][..copy_w * 3];
+        for (x, px) in dst.chunks_exact_mut(3).enumerate() {
+            px.copy_from_slice(&src_row[x / scale * 3..][..3]);
+        }
+    }
+}
+
 /// 未知字符先归一成 '?' 再缓存，缓存大小有上限。
 fn supported(ch: char) -> char {
     match ch {
@@ -316,5 +339,20 @@ mod tests {
         r.scanline_strength = 0.0;
         let pix = r.render(&cells, 3).0;
         assert_eq!(at(pix, CELL_WIDTH + 4, 8), 255);
+    }
+
+    #[test]
+    fn upscale_repeats_pixels_and_pads() {
+        // 2 × 1 的源图：红、绿。放大 2 倍放进 5 × 3 的画布。
+        let src = [255, 0, 0, 0, 255, 0];
+        let mut out = Vec::new();
+        upscale(&mut out, &src, (2, 1), 2, (5, 3), 7);
+        let px = |x: usize, y: usize| &out[(y * 5 + x) * 3..][..3];
+        assert_eq!(px(0, 0), [255, 0, 0]);
+        assert_eq!(px(1, 1), [255, 0, 0]);
+        assert_eq!(px(2, 0), [0, 255, 0]);
+        assert_eq!(px(3, 1), [0, 255, 0]);
+        assert_eq!(px(4, 0), [7, 7, 7]);
+        assert_eq!(px(0, 2), [7, 7, 7]);
     }
 }

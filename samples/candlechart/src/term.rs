@@ -10,6 +10,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use tokio::sync::mpsc;
 
+use crate::crt::{CELL_HEIGHT, CELL_WIDTH};
+
 const BEGIN_UPDATE: &str = "\x1b[?2026h";
 const END_UPDATE: &str = "\x1b[?2026l";
 const ENTER_SCREEN: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J";
@@ -19,12 +21,26 @@ pub fn stdout_is_tty() -> bool {
     unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 }
 }
 
-/// 终端的列数和行数，取不到时返回 `None`。
-pub fn size() -> Option<(usize, usize)> {
+/// 终端的字符格数和 `TIOCGWINSZ` 报告的像素数。不报告像素的终端像素为 0。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WinSize {
+    pub cols: usize,
+    pub rows: usize,
+    pub px_w: usize,
+    pub px_h: usize,
+}
+
+/// 取不到窗口大小时返回 `None`。
+pub fn size() -> Option<WinSize> {
     let mut ws = MaybeUninit::<libc::winsize>::zeroed();
     let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, ws.as_mut_ptr()) } == 0;
     let ws = unsafe { ws.assume_init() };
-    (ok && ws.ws_col > 0 && ws.ws_row > 0).then_some((ws.ws_col as usize, ws.ws_row as usize))
+    (ok && ws.ws_col > 0 && ws.ws_row > 0).then_some(WinSize {
+        cols: ws.ws_col as usize,
+        rows: ws.ws_row as usize,
+        px_w: ws.ws_xpixel as usize,
+        px_h: ws.ws_ypixel as usize,
+    })
 }
 
 /// 关闭行缓冲和回显，按键不用回车就能读到。保留 ISIG，Ctrl-C 仍然发 SIGINT。
@@ -65,7 +81,7 @@ impl Drop for RawMode {
 pub fn keys() -> mpsc::UnboundedReceiver<Vec<u8>> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 256];
         let mut stdin = std::io::stdin().lock();
         while let Ok(n @ 1..) = stdin.read(&mut buf) {
             if tx.send(buf[..n].to_vec()).is_err() {
@@ -76,12 +92,77 @@ pub fn keys() -> mpsc::UnboundedReceiver<Vec<u8>> {
     rx
 }
 
-/// 逻辑网格的列数和行数。宽屏上图片会拉伸到整个窗口，逻辑网格最多 140 列，
-/// 每格像素不至于太小；行数按窗口比例算，保持格子的宽高比。
-pub fn fit(cols: usize, rows: usize) -> (usize, usize) {
-    let c = cols.min(140);
-    let r = ((rows * c + cols / 2) / cols).clamp(16, 64);
-    (c, r)
+/// 一帧的几何：逻辑网格多大，每个逻辑像素放大几倍，图片多大，铺在几个字符格上。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub grid_cols: usize,
+    pub grid_rows: usize,
+    /// 逻辑像素到图片像素的整数倍数，最近邻放大，扫描线和字形边缘不会被插值糊掉。
+    pub scale: usize,
+    pub image_w: usize,
+    pub image_h: usize,
+    /// 图片铺满左上角这么多字符格。
+    pub cols: usize,
+    pub rows: usize,
+}
+
+/// 按终端的设备像素排版，让图片和屏幕像素一一对应。`cell` 是一个字符格的设备像素宽高。
+///
+/// 放大倍数取最接近字符格高度的整数倍，逻辑网格因此和终端字号差不多大。
+/// 不知道像素大小时退回到固定的逻辑网格（最多 140 列），由终端拉伸，画面会发虚。
+pub fn layout(cols: usize, rows: usize, cell: Option<(f64, f64)>) -> Layout {
+    let Some((cw, ch)) = cell.filter(|&(w, h)| w >= 1.0 && h >= 1.0) else {
+        let grid_cols = cols.min(140);
+        let grid_rows = ((rows * grid_cols + cols / 2) / cols).clamp(16, 64);
+        return Layout {
+            grid_cols,
+            grid_rows,
+            scale: 1,
+            image_w: grid_cols * CELL_WIDTH,
+            image_h: grid_rows * CELL_HEIGHT,
+            cols,
+            rows,
+        };
+    };
+    let image_w = (cols as f64 * cw).round() as usize;
+    let image_h = (rows as f64 * ch).round() as usize;
+    let scale = ((ch / CELL_HEIGHT as f64).round() as usize).max(1);
+    Layout {
+        grid_cols: (image_w / (CELL_WIDTH * scale)).max(1),
+        grid_rows: (image_h / (CELL_HEIGHT * scale)).max(1),
+        scale,
+        image_w: image_w.max(CELL_WIDTH * scale),
+        image_h: image_h.max(CELL_HEIGHT * scale),
+        cols,
+        rows,
+    }
+}
+
+/// iTerm2 和 WezTerm 支持 `OSC 1337 ; ReportCellSize`，回报的单位是点，另带缩放倍数。
+/// `TIOCGWINSZ` 在 iTerm2 上报告的也是点，Retina 屏上只有设备像素的一半，所以要单独问。
+pub fn reports_cell_size() -> bool {
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    let program = var("TERM_PROGRAM");
+    var("TMUX").is_empty()
+        && (program == "iTerm.app" || program == "WezTerm" || var("LC_TERMINAL") == "iTerm2")
+}
+
+/// 请求字符格大小，回报从标准输入读到，用 [`parse_cell_size`] 解析。
+pub fn request_cell_size() {
+    write_all(b"\x1b]1337;ReportCellSize\x1b\\");
+}
+
+/// 解析 `ESC ] 1337 ; ReportCellSize=高;宽[;倍数] ST`，返回设备像素的 `(宽, 高)`。
+pub fn parse_cell_size(bytes: &[u8]) -> Option<(f64, f64)> {
+    const KEY: &[u8] = b"ReportCellSize=";
+    let start = bytes.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
+    let rest = &bytes[start..];
+    let end = rest.iter().position(|&b| b == 0x1b || b == 0x07)?;
+    let text = std::str::from_utf8(&rest[..end]).ok()?;
+    let mut nums = text.split(';').map(|v| v.trim().parse::<f64>().ok());
+    let (h, w) = (nums.next()??, nums.next()??);
+    let scale = nums.next().flatten().unwrap_or(1.0);
+    (h > 0.0 && w > 0.0 && scale > 0.0).then_some((w * scale, h * scale))
 }
 
 pub struct Screen {
@@ -276,9 +357,34 @@ mod tests {
     }
 
     #[test]
-    fn fit_keeps_window_aspect() {
-        assert_eq!(fit(100, 30), (100, 30));
-        assert_eq!(fit(280, 70), (140, 35));
-        assert_eq!(fit(400, 40), (140, 16));
+    fn layout_without_pixels_keeps_old_grid() {
+        let l = layout(280, 70, None);
+        assert_eq!((l.grid_cols, l.grid_rows, l.scale), (140, 35, 1));
+        assert_eq!((l.image_w, l.image_h, l.cols, l.rows), (1260, 630, 280, 70));
+    }
+
+    #[test]
+    fn layout_matches_device_pixels() {
+        // Retina 上 iTerm2 默认字号：每格 7.2 × 17 点，缩放 2 倍。
+        let l = layout(200, 50, Some((14.4, 34.0)));
+        assert_eq!((l.image_w, l.image_h), (2880, 1700));
+        assert_eq!(l.scale, 2);
+        assert_eq!((l.grid_cols, l.grid_rows), (2880 / 18, 1700 / 36));
+        // 非 Retina：一倍。
+        assert_eq!(layout(100, 30, Some((8.0, 17.0))).scale, 1);
+    }
+
+    #[test]
+    fn parses_cell_size_reports() {
+        assert_eq!(
+            parse_cell_size(b"\x1b]1337;ReportCellSize=17.0;7.2;2.0\x1b\\"),
+            Some((14.4, 34.0))
+        );
+        assert_eq!(
+            parse_cell_size(b"\x1b]1337;ReportCellSize=16;8\x07"),
+            Some((8.0, 16.0))
+        );
+        assert_eq!(parse_cell_size(b"\x1b[A"), None);
+        assert_eq!(parse_cell_size(b"\x1b]1337;ReportCellSize=17.0;7"), None);
     }
 }
