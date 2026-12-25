@@ -1523,16 +1523,24 @@ impl Session {
             ConnectionSource::Market => "行情".to_owned(),
             ConnectionSource::TradingStatus => "交易状态".to_owned(),
         };
-        let codes: Vec<_> = self
+        let mut notices: Vec<String> = self
             .core
             .recent_notifications()
             .items
             .iter()
             .rev()
             .filter(|n| n.source == route.source)
-            .filter_map(|n| n.value.code)
             .take(8)
+            .map(|n| {
+                let text = n.value.content.as_deref().unwrap_or_default().to_owned();
+                match n.value.code {
+                    Some(code) if text.is_empty() => code.to_string(),
+                    Some(code) => format!("{code} {text}"),
+                    None => text,
+                }
+            })
             .collect();
+        notices.reverse();
         let failure = self
             .core
             .connection_status(&route.source)
@@ -1545,7 +1553,7 @@ impl Session {
             Phase::Open { .. } => "截面同步",
         };
         format!(
-            "{what} 在 connect_timeout 内没有就绪，阶段={stage}，代次={:?}，失败次数={}，最近失败={}，通知代码={codes:?}",
+            "{what} 在 connect_timeout 内没有就绪，阶段={stage}，代次={:?}，失败次数={}，最近失败={}，通知={notices:?}",
             route.generation,
             route.failures,
             failure.as_deref().unwrap_or("无")

@@ -65,5 +65,9 @@ name = "sim_trade"
 required-features = ["native"]
 
 [[example]]
+name = "simnow"
+required-features = ["native"]
+
+[[example]]
 name = "trade"
 required-features = ["native"]

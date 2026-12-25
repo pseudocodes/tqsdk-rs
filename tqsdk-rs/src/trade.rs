@@ -1618,7 +1618,7 @@ impl TqCore {
                     Ok(AccountGrant::NeedsGrant(b.login_id.to_string()))
                 } else {
                     Err(Error::PermissionDenied {
-                        target: crate::trade::mask(b.login_id.as_str()),
+                        target: b.login_id.to_string(),
                         required: "账户授权".into(),
                     })
                 }
@@ -1789,20 +1789,10 @@ impl TqCore {
 
     pub(crate) fn describe_account(&self, account: &AccountKey) -> String {
         match self.trade_route(account) {
-            Ok(r) => format!("{} {}", r.broker_id, mask(&r.login)),
+            Ok(r) => format!("{} {}", r.broker_id, r.login),
             Err(_) => account.to_string(),
         }
     }
-}
-
-pub(crate) fn mask(login: &str) -> String {
-    let chars: Vec<char> = login.chars().collect();
-    if chars.len() <= 4 {
-        return "*".repeat(chars.len());
-    }
-    let head: String = chars[..2].iter().collect();
-    let tail: String = chars[chars.len() - 2..].iter().collect();
-    format!("{head}{}{tail}", "*".repeat(chars.len() - 4))
 }
 
 #[derive(Clone, Debug)]

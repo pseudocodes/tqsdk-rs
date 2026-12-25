@@ -93,9 +93,10 @@ while let Some(notice) = events.next_event().await? {
 | `query`         | 合约、主连、期权、交易日历查询           |
 | `sim_trade`     | TqApi 加本地模拟账户：开仓、平今         |
 | `trade`         | TradeClient 操作快期模拟账户：挂单、撤单 |
+| `simnow`        | TqApi 加 SimNow 仿真账户：开仓、平今     |
 | `backtest`      | 双均线策略回测并打印统计报告             |
 
-[`samples/candlechart`](https://github.com/pseudocodes/tqsdk-rs/tree/main/samples/candlechart) 在终端里实时画 K 线图（上面的截图）：`cargo run --release -p candlechart`。
+[`samples/candlechart`](https://github.com/pseudocodes/tqsdk-rs/tree/main/samples/candlechart) 在终端里实时画带 CRT 扫描线和辉光的 K 线图（上面的截图）：`cargo run --release -p candlechart`。它把每帧画成 PNG 交给终端显示，需要 iTerm2、kitty、Ghostty、WezTerm 等支持图片的终端，`[` / `]` 调节辉光；输出重定向到文件时只写一张 PNG 静帧。
 
 ## 回测性能
 
