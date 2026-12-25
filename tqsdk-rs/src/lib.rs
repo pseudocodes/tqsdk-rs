@@ -2,6 +2,7 @@ mod auth;
 mod backtest;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 mod client;
+mod combination;
 mod core;
 mod export;
 mod history;
@@ -119,6 +120,9 @@ pub mod component {
         atm_options, cont_symbols_query_text, edb_align_daily, filter_options,
         option_chain_query_text, option_levels, symbol_info_query_text, symbols_query_text,
     };
+    pub mod combination {
+        pub use crate::combination::{translate_inbound, translate_outbound};
+    }
     pub mod option {
         pub use crate::option::{
             bs_price, delta, gamma, implied_volatility, rho, theta, vega, years_to_expiry,

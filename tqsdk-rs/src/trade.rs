@@ -77,6 +77,7 @@ pub(crate) struct Source {
     pub(crate) capabilities_version: u64,
     pub(crate) baseline_installs: u64,
     pub(crate) peek_pending: bool,
+    statements: BTreeMap<TradingDay, Arc<str>>,
     pub(crate) index: usize,
 }
 
@@ -85,7 +86,6 @@ pub(crate) struct TradeRecovery {
     pub(crate) packets: Vec<Vec<Node<'static>>>,
     pub(crate) bytes: usize,
     pub(crate) abandoned: bool,
-    pub(crate) complete: bool,
 }
 
 impl TradeRecovery {
@@ -99,7 +99,6 @@ impl TradeRecovery {
             packets: Vec::new(),
             bytes: 0,
             abandoned: false,
-            complete: false,
         }
     }
     pub(crate) fn objects(&self) -> usize {
@@ -136,6 +135,7 @@ impl TradeBook {
             capabilities_version: 0,
             baseline_installs: 0,
             peek_pending: false,
+            statements: BTreeMap::new(),
             index: self.sources.len(),
         };
         self.sources.insert(account.key().clone(), source);
@@ -153,6 +153,13 @@ impl TradeBook {
         self.sources
             .get_mut(account)
             .expect("调用方已确认账户已登记")
+    }
+
+    fn check_writable(&self, account: &AccountKey) -> Result<()> {
+        if self.source(account)?.account.is_read_only() {
+            return invalid("只读账户不能发送交易命令");
+        }
+        Ok(())
     }
 
     pub(crate) fn check_remote(&self, account: &AccountKey) -> Result<()> {
@@ -202,17 +209,24 @@ impl TradeBook {
         let AccountSetup::Broker(b) = &**setup else {
             return Ok(vec![json_packet(&req)]);
         };
-        let info = &b.client_info;
+        let fresh = b.provider.as_ref().map(|f| f()).transpose()?;
+        let info = fresh.as_ref().unwrap_or(&b.client_info);
+        info.validate()?;
         if let Some(mac) = &info.mac_address {
             req["client_mac_address"] = mac.as_str().into();
         }
-        if let (Some(app), Some(system)) = (&info.app_id, &info.system_info) {
+        if let Some(app) = &info.app_id {
             req["client_app_id"] = app.as_str().into();
+        }
+        if let Some(system) = &info.system_info {
             req["client_system_info"] = system.as_str().into();
         }
         if let Some((front_broker, front_url)) = &b.front {
             req["broker_id"] = front_broker.as_str().into();
             req["front"] = front_url.as_str().into();
+        }
+        if b.read_only {
+            return Ok(vec![json_packet(&req)]);
         }
         let confirm = serde_json::json!({"aid": "confirm_settlement"});
         Ok(vec![json_packet(&req), json_packet(&confirm)])
@@ -436,6 +450,7 @@ fn each(
 pub(crate) type ExtraEdits = Vec<(String, Option<ExtraValue>)>;
 
 fn decode_fields<T: Schema>(
+    branch: &str,
     next: &mut T,
     node: &Node<'_>,
     required: &[T::Field],
@@ -461,11 +476,16 @@ fn decode_fields<T: Schema>(
         };
         if *value == Node::Null {
             if required.contains(&field) {
-                return protocol(format!("要素字段 {name} 不能为 null"));
+                return protocol(format!("trade.*.{branch}.*.{name} 不能为 null"));
             }
             next.copy_field(&blank, field);
         } else {
-            next.decode_field(field, value)?;
+            next.decode_field(field, value).map_err(|_| {
+                Error::Protocol(format!(
+                    "trade.*.{branch}.*.{name} 的值是{}，类型或取值不符",
+                    value.kind()
+                ))
+            })?;
         }
         assigned.insert(T::field_code(field));
     }
@@ -601,6 +621,7 @@ fn admit_account(
     let mut next = staged.value.clone();
     let mut extras = Vec::new();
     let assigned = decode_fields(
+        "accounts",
         &mut next,
         node,
         &[],
@@ -641,6 +662,7 @@ fn admit_position(
     let mut next = staged.value.clone();
     let mut extras = Vec::new();
     let assigned = decode_fields(
+        "positions",
         &mut next,
         node,
         &[],
@@ -748,6 +770,7 @@ fn admit_order(
     let mut next = staged.value.clone();
     let mut extras = Vec::new();
     let assigned = decode_fields(
+        "orders",
         &mut next,
         node,
         ORDER_REQUIRED,
@@ -769,6 +792,10 @@ fn admit_order(
     }
     if let Some(symbol) = parts.resolve(&staged.value.symbol, creating)? {
         next.symbol = symbol;
+    }
+    next.repr.apply(node);
+    if node.get("hedge_flag_leg2") == Some(&Node::Null) {
+        staged.note_extra("hedge_flag_leg2".into());
     }
     if request.is_some_and(|r| r != (next.direction, next.offset, next.volume_orign)) {
         txn.counters.order_request_mismatches += 1;
@@ -810,6 +837,7 @@ fn admit_trade(
     let mut next = staged.value.clone();
     let mut extras = Vec::new();
     let assigned = decode_fields(
+        "trades",
         &mut next,
         node,
         TRADE_REQUIRED,
@@ -866,11 +894,10 @@ fn decode_grouped<T: Schema>(
     node: &Node<'_>,
     groups: &[&str],
     unknown: &mut u64,
-    mut identity: impl FnMut(&str, &Node<'_>) -> Result<bool>,
+    expected: &[(&str, &str)],
 ) -> Result<FieldMask> {
     fn set<T: Schema>(
         next: &mut T,
-        blank: &T,
         assigned: &mut FieldMask,
         name: &str,
         value: &Node<'_>,
@@ -880,38 +907,29 @@ fn decode_grouped<T: Schema>(
             *unknown += 1;
             return Ok(());
         };
-        if *value == Node::Null {
-            next.copy_field(blank, field);
-        } else {
-            next.decode_field(field, value)?;
-        }
+        next.decode_field(field, value)?;
         assigned.insert(T::field_code(field));
         Ok(())
     }
     let Some(entries) = node.as_obj() else {
         return protocol(format!("风控对象应为对象，实际是{}", node.kind()));
     };
-    let blank = next.blank();
     let mut assigned = FieldMask::EMPTY;
     for (name, value) in entries {
-        if identity(name, value)? {
-            continue;
+        if let Some((_, id)) = expected.iter().find(|(key, _)| *key == name)
+            && *value != Node::Null
+            && value.as_str() != Some(*id)
+        {
+            return protocol(format!("风控对象的 {name} 与键不一致"));
         }
         if !groups.contains(&name.as_ref()) {
-            set(next, &blank, &mut assigned, name, value, unknown)?;
+            set(next, &mut assigned, name, value, unknown)?;
             continue;
         }
         match value {
             Node::Obj(inner) => {
                 for (k, v) in inner {
-                    set(
-                        next,
-                        &blank,
-                        &mut assigned,
-                        &format!("{name}.{k}"),
-                        v,
-                        unknown,
-                    )?;
+                    set(next, &mut assigned, &format!("{name}.{k}"), v, unknown)?;
                 }
             }
             Node::Null => {
@@ -919,7 +937,7 @@ fn decode_grouped<T: Schema>(
                 for field in T::FIELDS {
                     let full = T::field_name(*field);
                     if full.starts_with(&prefix) {
-                        set(next, &blank, &mut assigned, full, &Node::Null, unknown)?;
+                        set(next, &mut assigned, full, &Node::Null, unknown)?;
                     }
                 }
             }
@@ -927,18 +945,6 @@ fn decode_grouped<T: Schema>(
         }
     }
     Ok(assigned)
-}
-
-fn identity_key(name: &str, value: &Node<'_>, expected: &[(&str, &str)]) -> Result<bool> {
-    let Some((_, want)) = expected.iter().find(|(k, _)| *k == name) else {
-        return Ok(false);
-    };
-    match value {
-        Node::Null => Ok(true),
-        Node::Str(v) if v == want => Ok(true),
-        _ if *want == "*" && value.as_str().is_some() => Ok(true),
-        _ => protocol(format!("风控对象的 {name} 与键不一致")),
-    }
 }
 
 fn admit_exchange_risk(
@@ -965,7 +971,7 @@ fn admit_exchange_risk(
         node,
         ExchangeRiskRule::GROUPS,
         &mut txn.counters.unknown_fields,
-        |name, value| identity_key(name, value, &[("exchange_id", exchange), ("user_id", "*")]),
+        &[("exchange_id", exchange)],
     )?;
     update(staged, &mut txn.next_seq, next, assigned);
     Ok(())
@@ -995,14 +1001,13 @@ fn admit_symbol_risk(
     let expected = [
         ("exchange_id", symbol.exchange_id()),
         ("instrument_id", symbol.instrument_id()),
-        ("user_id", "*"),
     ];
     let assigned = decode_grouped(
         &mut next,
         node,
         SymbolRiskState::GROUPS,
         &mut txn.counters.unknown_fields,
-        |name, value| identity_key(name, value, &expected),
+        &expected,
     )?;
     update(staged, &mut txn.next_seq, next, assigned);
     Ok(())
@@ -1276,6 +1281,7 @@ pub struct OrderRequest {
     pub time_condition: TimeCondition,
     pub volume_condition: VolumeCondition,
     pub offset_leg2: Option<Offset>,
+    pub is_swap_order: bool,
     pub order_id: Option<OrderId>,
 }
 
@@ -1299,6 +1305,7 @@ impl OrderRequest {
             time_condition,
             volume_condition: VolumeCondition::Any,
             offset_leg2: None,
+            is_swap_order: false,
             order_id: None,
         }
     }
@@ -1363,6 +1370,11 @@ impl OrderRequest {
         self.volume_condition = VolumeCondition::All;
         self
     }
+    pub fn with_swap_order(mut self) -> Self {
+        self.is_swap_order = true;
+        self
+    }
+
     pub fn with_offset_leg2(mut self, offset: Offset) -> Self {
         self.offset_leg2 = Some(offset);
         self
@@ -1539,23 +1551,6 @@ fn pending_order(account: &AccountKey, order_id: &OrderId, request: &OrderReques
     order
 }
 
-impl Source {
-    pub(crate) fn recovery_symbols(&self) -> BTreeSet<Symbol> {
-        let Some(r) = &self.recovery else {
-            return BTreeSet::new();
-        };
-        let l = &r.layer;
-        let positions = l.positions.entries.values().filter(|s| s.present);
-        let orders = l.orders.entries.values().filter(|s| s.present);
-        let trades = l.trades.entries.values().filter(|s| s.present);
-        positions
-            .map(|s| s.value.symbol.clone())
-            .chain(orders.map(|s| s.value.symbol.clone()))
-            .chain(trades.map(|s| s.value.symbol.clone()))
-            .collect()
-    }
-}
-
 pub(crate) fn capabilities(node: &Node<'_>) -> Result<Vec<(String, bool)>> {
     let mut out: Vec<(String, bool)> = match node.get("capabilities") {
         Some(Node::Obj(entries)) => entries
@@ -1619,7 +1614,7 @@ impl TqCore {
         let rights = self.market.rights();
         match &*self.trade.source(account)?.account.setup {
             AccountSetup::Broker(b) if !rights.has_account(b.login_id.as_str()) => {
-                if b.auto_grant {
+                if b.auto_grant && !b.read_only {
                     Ok(AccountGrant::NeedsGrant(b.login_id.to_string()))
                 } else {
                     Err(Error::PermissionDenied {
@@ -1717,7 +1712,8 @@ impl TqCore {
         s.ready_pending = false;
         s.recovery = None;
         s.peek_pending = false;
-        self.requests.previews_closed(key);
+        s.statements.clear();
+        self.requests.trade_queries_closed(key);
     }
 
     pub(crate) fn trade_ready_installed(&mut self) {
@@ -1737,6 +1733,7 @@ impl TqCore {
             let source = ConnectionSource::Trade(key);
             let link = self.links.entry(source.clone()).or_default();
             link.state = ConnectionState::Ready;
+            link.last_failure = None;
             link.ever_ready = true;
             link.attempt = 0;
             self.push_event(source, ConnectionEvent::Ready);
@@ -1817,6 +1814,7 @@ pub struct TradeWire {
     pub direction: Option<Direction>,
     pub offset: Option<Offset>,
     pub offset_leg2: Option<Offset>,
+    pub is_swap_order: bool,
     pub volume: Option<i64>,
     pub price_type: Option<PriceType>,
     pub limit_price: Option<f64>,
@@ -1891,8 +1889,8 @@ impl TqCore {
                     b.broker_id, b.login_id
                 ));
             }
-            (AccountKind::KqSim, "SSE" | "SZSE") => {
-                return invalid("快期模拟暂不支持股票及 ETF 期权交易，股票交易请使用 TqKqStock。");
+            (AccountKind::KqSim, "SSE" | "SZSE") if symbol.instrument_id().len() == 6 => {
+                return invalid("快期模拟暂不支持股票交易，股票交易请使用 TqKqStock。");
             }
             _ => {}
         }
@@ -1933,6 +1931,7 @@ impl TqCore {
             direction: Some(request.direction),
             offset: Some(request.offset),
             offset_leg2: request.offset_leg2,
+            is_swap_order: request.is_swap_order,
             volume: Some(request.volume),
             price_type: Some(request.price_type),
             limit_price: request.limit_price,
@@ -1963,6 +1962,7 @@ impl TqCore {
             direction: None,
             offset: None,
             offset_leg2: None,
+            is_swap_order: false,
             volume: None,
             price_type: None,
             limit_price: None,
@@ -1982,6 +1982,7 @@ impl TqCore {
         command: PreparedCommand,
         wire: TradeWire,
     ) -> Result<PreparedTrade> {
+        self.trade.check_writable(account)?;
         if self.prepared.fetch_add(1, AtomicOrdering::Relaxed) >= self.options.max_prepared_trades {
             self.prepared.fetch_sub(1, AtomicOrdering::Relaxed);
             return Err(Error::ResourceExhausted(format!(
@@ -2097,6 +2098,7 @@ impl TqCore {
     ) -> Result<CommandId> {
         self.ensure_open()?;
         let s = self.trade.source(account)?;
+        self.trade.check_writable(account)?;
         let exchange = update.exchange_id.clone();
         if !matches!(exchange.as_str(), "SSE" | "SZSE") {
             return invalid(format!(
@@ -2340,6 +2342,9 @@ fn trade_packet(wire: &TradeWire) -> WirePacket {
         if let Some(price) = wire.limit_price {
             pack["limit_price"] = price.into();
         }
+        if wire.is_swap_order {
+            pack["is_swap_order"] = true.into();
+        }
         if let Some(leg2) = wire.offset_leg2 {
             pack["offset_leg2"] = wire_name(OFFSET, leg2).into();
         }
@@ -2409,43 +2414,34 @@ impl TqCore {
         )
     }
 
-    fn guard_clock(&self) -> Result<crate::core::ClockSample> {
-        self.clock
-            .ok_or_else(|| Error::InvalidRequest("本地风控需要宿主注入的时钟".into()))
+    fn guard_context<'a>(&self, images: &'a StateImages) -> Result<RiskContext<'a>> {
+        let (Some(trading_day), Some(clock)) = (self.pulse_clock().trading_day, self.clock) else {
+            return invalid("本地风控需要宿主注入的时钟");
+        };
+        let (orders, trades, positions) = images;
+        Ok(RiskContext {
+            trading_day,
+            monotonic_ns: clock.monotonic_ns,
+            state: TradeStateView {
+                orders,
+                trades,
+                positions,
+            },
+        })
     }
 
     fn run_guards(&mut self, attempt: TradeAttempt<'_>) -> Result<()> {
         if self.guards.list.is_empty() {
             return Ok(());
         }
-        let clock = self.guard_clock()?;
-        let (orders, trades, positions) = self.state_images();
-        let context = RiskContext {
-            trading_day: crate::core::trading_day(clock.wall_ns),
-            monotonic_ns: clock.monotonic_ns,
-            state: TradeStateView {
-                orders: &orders,
-                trades: &trades,
-                positions: &positions,
-            },
-        };
+        let images = self.state_images();
+        let context = self.guard_context(&images)?;
         self.guards.run(attempt, &context)
     }
 
     pub fn add_guard(&mut self, mut guard: Box<dyn OrderGuard>) -> Result<GuardId> {
         self.ensure_open()?;
-        let clock = self.guard_clock()?;
-        let (orders, trades, positions) = self.state_images();
-        let context = RiskContext {
-            trading_day: crate::core::trading_day(clock.wall_ns),
-            monotonic_ns: clock.monotonic_ns,
-            state: TradeStateView {
-                orders: &orders,
-                trades: &trades,
-                positions: &positions,
-            },
-        };
-        guard.attached(&context);
+        guard.attached(&self.guard_context(&self.state_images())?);
         Ok(self.guards.add(guard))
     }
 
@@ -2453,11 +2449,7 @@ impl TqCore {
         self.guards.remove(id)
     }
 
-    pub(crate) fn check_guard_day(&mut self) {
-        let Some(clock) = self.clock else {
-            return;
-        };
-        let day = crate::core::trading_day(clock.wall_ns);
+    pub(crate) fn check_guard_day(&mut self, day: TradingDay) {
         match self.guards.day.replace(day) {
             Some(previous) if previous != day => {
                 for (_, guard) in &mut self.guards.list {
@@ -2827,6 +2819,7 @@ impl TqCore {
         self.ensure_open()?;
         let account = request.account.clone();
         self.trade.check_remote(&account)?;
+        self.trade.check_writable(&account)?;
         if !self.account_ready(&account)? {
             return Err(Error::Connection(format!("账户 {account} 尚未就绪")));
         }
@@ -2983,7 +2976,122 @@ impl Entry {
             http: None,
             history: None,
             preview: Some(state),
+            statement_day: None,
             outcome: Outcome::Pending,
         }
+    }
+}
+
+impl TqCore {
+    pub fn begin_settlement_info(
+        &mut self,
+        account: &AccountKey,
+        day: TradingDay,
+    ) -> Result<RequestId> {
+        self.ensure_open()?;
+        let source = self.trade.source(account)?;
+        if self.backtest_status().is_ok() || source.account.kind() != AccountKind::Broker {
+            return invalid("当前账户类型不支持查询结算单信息");
+        }
+        self.trade.check_writable(account)?;
+        if !self.account_ready(account)? {
+            return Err(Error::Connection("交易账户尚未就绪".into()));
+        }
+        if self.requests.pending() >= self.options.max_pending_requests {
+            return Err(Error::ResourceExhausted("在途请求已达上限".into()));
+        }
+        let cached = source.statements.get(&day).cloned();
+        let source = ConnectionSource::Trade(account.clone());
+        let pending = self
+            .requests
+            .entries
+            .values()
+            .any(|e| e.waits_for_statement(&source, day));
+        let id = self.requests.alloc();
+        self.requests.entries.insert(
+            id,
+            Entry {
+                kind: RequestKind::SettlementInfo,
+                source: Some(source.clone()),
+                statement_day: Some(day),
+                resent: false,
+                resend: false,
+                graphql: None,
+                http: None,
+                history: None,
+                preview: None,
+                outcome: Outcome::Pending,
+            },
+        );
+        if let Some(text) = cached {
+            self.requests
+                .finish(id, Outcome::Ready(Payload::SettlementInfo(text)));
+        } else if !pending {
+            let packet = json_packet(
+                &serde_json::json!({"aid":"qry_settlement_info","trading_day":day.yyyymmdd()}),
+            );
+            self.outbox.push(&source, EffectKind::Query, packet, None);
+        }
+        Ok(id)
+    }
+
+    pub fn take_settlement_info(&mut self, id: RequestId) -> Result<Arc<str>> {
+        match self.requests.take_ready(id, RequestKind::SettlementInfo)?.0 {
+            Payload::SettlementInfo(text) => Ok(text),
+            _ => unreachable!("已核对请求类型"),
+        }
+    }
+
+    pub(crate) fn receive_statement(&mut self, key: &AccountKey, node: &Node<'_>) -> Result<()> {
+        let Some(Node::Int(day)) = node.get("trading_day") else {
+            return Ok(());
+        };
+        let Some(day) = i32::try_from(*day)
+            .ok()
+            .and_then(|d| TradingDay::try_from(d).ok())
+        else {
+            return Ok(());
+        };
+        let source = ConnectionSource::Trade(key.clone());
+        let ids: Vec<_> = self
+            .requests
+            .entries
+            .iter()
+            .filter(|(_, e)| e.waits_for_statement(&source, day))
+            .map(|(id, _)| *id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if let Some(user) = node.get("user_name")
+            && user.as_str() != self.trade.wire_user(key).as_deref()
+        {
+            return protocol("结算单来源账户不符");
+        }
+        let text: Arc<str> = match node.get("settlement_info") {
+            None => Arc::from(""),
+            Some(Node::Str(text)) => Arc::from(text.as_ref()),
+            _ => return protocol("结算单正文应为字符串"),
+        };
+        let cache = &mut self.trade.source_mut(key).statements;
+        if cache.len() < self.options.max_query_slots
+            && text.len() + cache.values().map(|s| s.len()).sum::<usize>()
+                <= self.options.max_query_slot_bytes
+        {
+            cache.insert(day, text.clone());
+        }
+        for id in ids {
+            self.requests
+                .finish(id, Outcome::Ready(Payload::SettlementInfo(text.clone())));
+        }
+        Ok(())
+    }
+}
+
+impl Entry {
+    fn waits_for_statement(&self, source: &ConnectionSource, day: TradingDay) -> bool {
+        self.statement_day == Some(day)
+            && self.source.as_ref() == Some(source)
+            && matches!(self.outcome, Outcome::Pending)
     }
 }

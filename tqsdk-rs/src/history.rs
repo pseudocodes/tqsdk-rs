@@ -1113,6 +1113,7 @@ impl Entry {
             http: None,
             history: Some(collector),
             preview: None,
+            statement_day: None,
             outcome: Outcome::Pending,
         }
     }

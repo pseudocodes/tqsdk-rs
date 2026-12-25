@@ -23,7 +23,7 @@ use crate::transport::{
 
 const CLIENT_ID: &str = "shinny_tq";
 const CLIENT_SECRET: &str = "be30b9f4-6862-488a-99ad-21bde0400081";
-pub(crate) const DEFAULT_USER_AGENT: &str = "tqsdk-python 3.10.4";
+pub(crate) const DEFAULT_USER_AGENT: &str = "tqsdk-python 3.10.6";
 const AUTH_URL: &str = "https://auth.shinnytech.com";
 const NAME_SERVICE_URL: &str = "https://api.shinnytech.com/ns";
 const TD_SERVICE_URL: &str = "https://files.shinnytech.com";
@@ -625,7 +625,7 @@ struct LinkTask {
     notify: Notify,
 }
 
-type Socket = WebSocket<yawc::MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket = WebSocket<reqwest::Upgraded>;
 
 enum Step {
     Command(Option<Command>),
@@ -800,30 +800,97 @@ async fn connect(
     handshake: &HandshakeAuth,
     max: usize,
 ) -> std::result::Result<Socket, TransportError> {
-    let url = endpoint.as_str().parse().map_err(|e| {
-        TransportError::new(TransportErrorKind::Resolve, format!("地址不合法：{e}"))
-    })?;
-    let request = handshake
-        .headers()
-        .fold(yawc::HttpRequest::builder(), |b, (name, value)| {
-            b.header(name, value.expose())
-        });
+    use base64::engine::general_purpose::STANDARD;
+    use reqwest::header;
+    use sha1::{Digest, Sha1};
+
+    let invalid = |msg: &str| TransportError::new(TransportErrorKind::Handshake, msg);
+    let mut url = reqwest::Url::parse(endpoint.as_str()).map_err(|_| invalid("无效的地址"))?;
+    let scheme = match url.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        _ => return Err(invalid("需要 ws 或 wss")),
+    };
+    url.set_scheme(scheme).map_err(|_| invalid("无效的地址"))?;
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| invalid("无法创建握手客户端"))?;
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|_| invalid("无法生成 WebSocket key"))?;
+    let key = STANDARD.encode(nonce);
+    let mut request = client.get(url);
+    for (name, value) in handshake.headers() {
+        if name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("upgrade")
+            || name.to_ascii_lowercase().starts_with("sec-websocket-")
+        {
+            return Err(invalid("重复的 WebSocket 握手头"));
+        }
+        request = request.header(name, value.expose());
+    }
+    let response = request
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, &key)
+        .header(
+            header::SEC_WEBSOCKET_EXTENSIONS,
+            "permessage-deflate; server_no_context_takeover",
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            let kind = if e.is_connect() {
+                TransportErrorKind::Connect
+            } else {
+                TransportErrorKind::Handshake
+            };
+            TransportError::new(kind, e.without_url().to_string())
+        })?;
+    if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+        return Err(invalid(&format!("HTTP {}", response.status().as_u16())));
+    }
+    let headers = response.headers();
+    let has = |name, token: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .any(|s| s.trim().eq_ignore_ascii_case(token))
+    };
+    let expected = STANDARD.encode(
+        Sha1::new()
+            .chain_update(key)
+            .chain_update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+            .finalize(),
+    );
+    if !has(header::CONNECTION, "upgrade")
+        || !has(header::UPGRADE, "websocket")
+        || headers
+            .get(header::SEC_WEBSOCKET_ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            != Some(expected.as_str())
+    {
+        return Err(invalid("无效的 WebSocket 升级应答"));
+    }
+    let extensions = headers
+        .get(header::SEC_WEBSOCKET_EXTENSIONS)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let io = response
+        .upgrade()
+        .await
+        .map_err(|_| invalid("WebSocket 升级失败"))?;
     let options = yawc::Options::default()
         .with_limits(max, max)
         .with_balanced_compression()
         .server_no_context_takeover();
-    WebSocket::connect(url)
-        .with_request(request)
-        .with_options(options)
-        .await
-        .map_err(|e| {
-            let kind = match &e {
-                WebSocketError::IoError(_) => TransportErrorKind::Connect,
-                WebSocketError::UrlParseError(_) => TransportErrorKind::Resolve,
-                _ => TransportErrorKind::Handshake,
-            };
-            TransportError::new(kind, e.to_string())
-        })
+    WebSocket::from_stream_with_extensions(io, yawc::Role::Client, extensions.as_deref(), options)
+        .map_err(|_| invalid("协商压缩失败"))
 }
 
 use std::collections::VecDeque;
@@ -1008,7 +1075,7 @@ struct Route {
     link: LinkId,
     phase: Phase,
     generation: Option<ConnectionGeneration>,
-    poisoned: Option<ConnectionGeneration>,
+    poisoned: Option<(ConnectionGeneration, String)>,
     endpoint: Option<Endpoint>,
     failures: u32,
     ever_ready: bool,
@@ -1440,7 +1507,7 @@ impl Session {
         self.begin_all()
     }
 
-    pub(crate) fn describe_pending(&self) -> String {
+    pub fn describe_pending(&self) -> String {
         let pending = self.routes.iter().find(|r| match &r.source {
             ConnectionSource::Trade(key) => !self.core.account_ready(key).unwrap_or(false),
             source => self
@@ -1448,28 +1515,41 @@ impl Session {
                 .connection_status(source)
                 .is_ok_and(|s| s.state != ConnectionState::Ready),
         });
-        let what = match pending.map(|r| &r.source) {
-            Some(ConnectionSource::Trade(key)) => {
-                format!("账户 {}", self.core.describe_account(key))
-            }
-            Some(_) => "行情".to_owned(),
-            None => "本地模拟账户".to_owned(),
+        let Some(route) = pending else {
+            return "本地模拟账户在 connect_timeout 内没有就绪".to_owned();
         };
-        let recent = self.core.recent_notifications();
-        let notices: Vec<String> = recent
+        let what = match &route.source {
+            ConnectionSource::Trade(key) => format!("账户 {}", self.core.describe_account(key)),
+            ConnectionSource::Market => "行情".to_owned(),
+            ConnectionSource::TradingStatus => "交易状态".to_owned(),
+        };
+        let codes: Vec<_> = self
+            .core
+            .recent_notifications()
             .items
             .iter()
             .rev()
+            .filter(|n| n.source == route.source)
+            .filter_map(|n| n.value.code)
             .take(8)
-            .rev()
-            .filter_map(|n| n.value.content.as_deref().map(str::to_owned))
             .collect();
-        let truncated = if recent.truncated || recent.items.len() > 8 {
-            "（更早的已截断）"
-        } else {
-            ""
+        let failure = self
+            .core
+            .connection_status(&route.source)
+            .ok()
+            .and_then(|s| s.last_failure);
+        let stage = match route.phase {
+            Phase::Idle | Phase::Authorizing(_) => "授权",
+            Phase::Opening => "握手",
+            Phase::Backoff(_) => "重试",
+            Phase::Open { .. } => "截面同步",
         };
-        format!("{what} 在 connect_timeout 内没有就绪；初始化通知{truncated}：{notices:?}")
+        format!(
+            "{what} 在 connect_timeout 内没有就绪，阶段={stage}，代次={:?}，失败次数={}，最近失败={}，通知代码={codes:?}",
+            route.generation,
+            route.failures,
+            failure.as_deref().unwrap_or("无")
+        )
     }
 
     fn check_timers(&mut self) -> Result<()> {
@@ -1800,13 +1880,24 @@ impl Session {
                 }
             }
             TransportEvent::OpenFailed { reason, .. } => {
-                self.failed(i, generation, reason.message, false)?;
+                let description = match reason
+                    .message
+                    .strip_prefix("HTTP ")
+                    .and_then(|s| s.parse::<u16>().ok())
+                {
+                    Some(code) => format!("WebSocket 握手 HTTP {code}"),
+                    None => format!("建连失败 {:?}", reason.kind),
+                };
+                self.failed(i, generation, description, false)?;
             }
             TransportEvent::Closed { reason, .. } => {
-                let reason = match reason {
-                    CloseReason::Requested => "主动关闭".to_owned(),
-                    CloseReason::Remote { code } => format!("远端关闭 {code:?}"),
-                    CloseReason::Error(e) => e.message,
+                let reason = match self.routes[i].poisoned.take() {
+                    Some((g, cause)) if g == generation => cause,
+                    _ => match reason {
+                        CloseReason::Requested => "主动关闭".into(),
+                        CloseReason::Remote { code } => format!("远端关闭 {code:?}"),
+                        CloseReason::Error(e) => format!("传输失败 {:?}", e.kind),
+                    },
                 };
                 self.failed(i, generation, reason, true)?;
             }
@@ -1876,7 +1967,11 @@ impl Session {
                 continue;
             };
             let generation = incoming.generation;
-            if Some(generation) == self.routes[i].poisoned {
+            if self.routes[i]
+                .poisoned
+                .as_ref()
+                .is_some_and(|(g, _)| *g == generation)
+            {
                 continue;
             }
             let now = self.now().monotonic_ns;
@@ -1898,8 +1993,13 @@ impl Session {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, source = ?source, "核心拒绝入站报文，关闭当前代次后重连");
-                    self.routes[i].poisoned = Some(generation);
+                    let reason = match e {
+                        Error::Protocol(text) if text.starts_with("trade.*.") => text,
+                        Error::ResourceExhausted(_) => "入站报文超出资源限制".into(),
+                        _ => "入站报文解码失败".into(),
+                    };
+                    tracing::warn!(%reason, ?source, ?generation, "关闭当前连接并重试");
+                    self.routes[i].poisoned = Some((generation, reason));
                     self.close_route(i);
                 }
             }

@@ -21,6 +21,7 @@ pub enum RequestKind {
     Http,
     History,
     Preview,
+    SettlementInfo,
     TradingStatus,
 }
 
@@ -121,6 +122,7 @@ pub(crate) enum Payload {
     Http(HttpResult),
     History,
     Preview(crate::trade::OrderPreview),
+    SettlementInfo(Arc<str>),
 }
 
 pub(crate) enum Outcome {
@@ -139,6 +141,7 @@ pub(crate) struct Entry {
     pub(crate) http: Option<(HttpQuery, bool)>,
     pub(crate) history: Option<crate::history::Collector>,
     pub(crate) preview: Option<crate::trade::PreviewState>,
+    pub(crate) statement_day: Option<TradingDay>,
     pub(crate) outcome: Outcome,
 }
 
@@ -439,22 +442,25 @@ impl RequestBook {
         })
     }
 
-    pub(crate) fn previews_closed(&mut self, account: &crate::model::AccountKey) {
+    pub(crate) fn trade_queries_closed(&mut self, account: &crate::model::AccountKey) {
         self.preview_out.retain(|(a, _)| a != account);
         let ids: Vec<RequestId> = self
             .entries
             .iter_mut()
             .filter(|(_, e)| matches!(e.outcome, Outcome::Pending))
             .filter_map(|(id, e)| {
-                let p = e.preview.as_mut().filter(|p| p.account == *account)?;
-                p.sent = false;
+                if let Some(p) = e.preview.as_mut().filter(|p| p.account == *account) {
+                    p.sent = false;
+                } else if !matches!(&e.source, Some(ConnectionSource::Trade(key)) if key == account && e.statement_day.is_some()) {
+                    return None;
+                }
                 Some(*id)
             })
             .collect();
         for id in ids {
             self.finish(
                 id,
-                Outcome::Failed(Error::Connection("预估所在的交易连接已断开".into())),
+                Outcome::Failed(Error::Connection("查询所在的交易连接已断开".into())),
             );
         }
     }
@@ -1904,6 +1910,7 @@ impl TqCore {
                     http: None,
                     history: None,
                     preview: None,
+                    statement_day: None,
                     outcome: Outcome::Pending,
                 },
             );
@@ -1936,6 +1943,7 @@ impl TqCore {
                 http: None,
                 history: None,
                 preview: None,
+                statement_day: None,
                 outcome: Outcome::Pending,
             },
         );
@@ -2159,6 +2167,7 @@ impl TqCore {
                 http: Some((query, false)),
                 history: None,
                 preview: None,
+                statement_day: None,
                 outcome: Outcome::Pending,
             },
         );

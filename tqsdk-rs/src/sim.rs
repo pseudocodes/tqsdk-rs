@@ -55,6 +55,7 @@ pub struct SimOrderInput {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SimValue {
+    Bool(bool),
     F64(f64),
     I64(i64),
     Str(String),
@@ -180,6 +181,7 @@ pub struct SimOrder {
     pub direction: Direction,
     pub offset: Offset,
     pub offset_leg2: Option<Offset>,
+    pub is_swap_order: bool,
     pub price_type: PriceType,
     pub limit_price: Option<f64>,
     pub time_condition: TimeCondition,
@@ -214,6 +216,9 @@ impl SimOrder {
             ("direction", s(wire(DIRECTION, self.direction))),
             ("offset", s(wire(OFFSET, self.offset))),
         ];
+        if self.is_swap_order {
+            out.push(("is_swap_order", SimValue::Bool(true)));
+        }
         if let Some(leg2) = self.offset_leg2 {
             out.push(("offset_leg2", s(wire(OFFSET, leg2))));
         }
@@ -774,6 +779,7 @@ impl SimLedger {
             direction: r.direction,
             offset: r.offset,
             offset_leg2: r.offset_leg2,
+            is_swap_order: r.is_swap_order,
             price_type: r.price_type,
             limit_price: r.limit_price,
             time_condition: r.time_condition,

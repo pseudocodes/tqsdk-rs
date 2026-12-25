@@ -808,7 +808,7 @@ pub(crate) struct Link {
     pub(crate) open: Option<ConnectionGeneration>,
     pub(crate) ever_ready: bool,
     pub(crate) attempt: u32,
-    last_failure: Option<String>,
+    pub(crate) last_failure: Option<String>,
     retry_at_monotonic_ns: Option<u64>,
 }
 
@@ -1850,11 +1850,13 @@ impl TqCore {
             }
             _ => return invalid(format!("{source:?} 的代次 {generation:?} 没有打开过")),
         }
-        if *source == ConnectionSource::Market
-            && let Some(driver) = &mut self.backtest
-        {
-            let value: serde_json::Value = serde_json::from_slice(packet.as_bytes())
-                .map_err(|e| Error::Protocol(format!("行情报文不是 JSON：{e}")))?;
+        if *source == ConnectionSource::Market && self.backtest.is_some() {
+            let mut node = protocol::parse(packet.as_bytes(), &self.limits())?;
+            if packet.as_bytes().contains(&b'-') {
+                crate::combination::inbound(&mut node)?;
+            }
+            let value = serde_json::Value::from(node);
+            let driver = self.backtest.as_mut().expect("已确认回测");
             let result = driver.on_md_packet(&value);
             match &result {
                 Ok(()) => self.diagnostics.packets_admitted += 1,
@@ -1882,7 +1884,10 @@ impl TqCore {
             max_json_depth: self.options.max_json_depth,
             max_string_bytes: self.options.max_string_bytes,
         };
-        let node = protocol::parse(bytes, &limits)?;
+        let mut node = protocol::parse(bytes, &limits)?;
+        if *source == ConnectionSource::Market && bytes.contains(&b'-') {
+            crate::combination::inbound(&mut node)?;
+        }
         let aid = node.get("aid").and_then(Node::as_str);
         let Some(aid) = aid.filter(|_| node.as_obj().is_some()) else {
             return protocol("消息应为带字符串字段 aid 的对象");
@@ -1893,6 +1898,9 @@ impl TqCore {
                 let s = self.trade.source_mut(key);
                 s.capabilities = capabilities;
                 s.capabilities_version += 1;
+            }
+            if let (ConnectionSource::Trade(key), "qry_settlement_info") = (source, aid) {
+                self.receive_statement(key, &node)?;
             }
             self.diagnostics.control_packets += 1;
             return Ok(());
@@ -1990,7 +1998,6 @@ impl TqCore {
             ConnectionSource::Trade(key) => self.trade.source_mut(key).peek_pending = false,
             ConnectionSource::TradingStatus => {}
         }
-        self.settle_trade_sources();
         Ok(())
     }
 
@@ -2041,9 +2048,7 @@ impl TqCore {
             .recovery
             .as_mut()
             .expect("调用方已确认");
-        if txn.more_data.get(key) == Some(&false) {
-            recovery.complete = true;
-        }
+        let complete = txn.more_data.get(key) == Some(&false);
         recovery.layer.merge(txn);
         recovery
             .packets
@@ -2051,6 +2056,10 @@ impl TqCore {
         recovery.bytes += len;
         if recovery.objects() > self.options.max_recovery_objects {
             return Err(self.abandon_trade_recovery(key));
+        }
+        if complete {
+            self.install_trade_baseline(key);
+            self.staged_envelopes += 1;
         }
         Ok(())
     }
@@ -2066,36 +2075,6 @@ impl TqCore {
         recovery.abandoned = true;
         self.diagnostics.recovery_failures += 1;
         Error::ResourceExhausted("交易恢复候选超过预算".into())
-    }
-
-    fn settle_trade_sources(&mut self) {
-        let waiting: Vec<AccountKey> = self
-            .trade
-            .sources
-            .iter()
-            .filter(|(_, s)| {
-                s.recovery
-                    .as_ref()
-                    .is_some_and(|r| r.complete && !r.abandoned)
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in waiting {
-            let symbols = self.trade.source_mut(&key).recovery_symbols();
-            let assume = self.options.metadata_mode == MetadataMode::Assume;
-            let mut ready = true;
-            for symbol in symbols {
-                if assume || self.has_info(&symbol) {
-                    continue;
-                }
-                ready = false;
-                let _ = self.market.ensure_meta(&symbol, false);
-            }
-            if ready {
-                self.install_trade_baseline(&key);
-                self.staged_envelopes += 1;
-            }
-        }
     }
 
     fn install_trade_baseline(&mut self, key: &AccountKey) {
@@ -2392,6 +2371,7 @@ impl TqCore {
                 if *source == ConnectionSource::TradingStatus {
                     self.status.requeue();
                     link.state = ConnectionState::Ready;
+                    link.last_failure = None;
                     link.ever_ready = true;
                     link.attempt = 0;
                     events.push(ConnectionEvent::Ready);
@@ -2512,6 +2492,7 @@ impl TqCore {
         };
         if link.state == ConnectionState::Synchronizing && (recovered || !link.ever_ready) {
             link.state = ConnectionState::Ready;
+            link.last_failure = None;
             link.ever_ready = true;
             link.attempt = 0;
             self.push_event(ConnectionSource::Market, ConnectionEvent::Ready);
@@ -2579,7 +2560,7 @@ impl TqCore {
         out.extend(packets.into_iter().map(|packet| Outbound {
             source: ConnectionSource::Market,
             generation,
-            packet,
+            packet: crate::combination::outbound(packet),
         }));
         Ok(out)
     }
@@ -2598,7 +2579,22 @@ impl TqCore {
         self.pump_previews();
         let s = self.trade.source(key)?;
         let ready = !s.gated || s.ready;
-        Ok(self.outbox.next(source, generation, ready))
+        let lease = self.outbox.next(source, generation, ready);
+        if s.account.is_read_only()
+            && let Some(ref entry) = lease
+        {
+            let allowed = match entry.kind {
+                EffectKind::Login => "req_login",
+                EffectKind::Peek => "peek_message",
+                _ => return invalid("只读账户禁止发送交易请求"),
+            };
+            let packet: serde_json::Value = serde_json::from_slice(entry.packet.as_bytes())
+                .map_err(|_| Error::Protocol("只读请求无法验证".into()))?;
+            if packet["aid"] != allowed {
+                return invalid("只读账户只允许登录和拉取更新");
+            }
+        }
+        Ok(lease)
     }
 
     pub fn release_effect(&mut self, lease: EffectLease) {
@@ -2764,12 +2760,17 @@ impl TqCore {
             self.diagnostics.staged_bytes = 0;
             self.trade_ready_installed();
             self.refresh_sets(crate::trade::SetKinds::of(&changes));
-            self.check_guard_day();
+        }
+        let clock = self.pulse_clock();
+        if state == WaitState::Updated
+            && let Some(day) = clock.trading_day
+        {
+            self.check_guard_day(day);
         }
         self.market.set_update(update);
         self.last_update = update;
         self.publish_ticks(update, ticks, recovered);
-        let pulse = DataPulse::new(update, state, self.pulse_clock(), changes, written);
+        let pulse = DataPulse::new(update, state, clock, changes, written);
         self.flow.release(|| FlowEvent::Published {
             sequence,
             pulse: pulse.clone(),
@@ -2952,7 +2953,7 @@ impl TqCore {
         }
     }
 
-    fn pulse_clock(&self) -> PulseClock {
+    pub(crate) fn pulse_clock(&self) -> PulseClock {
         let wall = self.now_ns();
         PulseClock {
             exchange_time_ns: wall,
@@ -3497,6 +3498,7 @@ fn fact_element(user: &str, fact: &SimFact) -> Node<'static> {
             let node = match value {
                 SimValue::F64(v) if v.is_nan() => Node::Null,
                 SimValue::F64(v) => Node::Float(v),
+                SimValue::Bool(v) => Node::Bool(v),
                 SimValue::I64(v) => Node::Int(v),
                 SimValue::Str(s) => Node::Str(s.into()),
             };

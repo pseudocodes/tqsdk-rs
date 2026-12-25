@@ -515,7 +515,9 @@ pub(crate) struct BrokerSetup {
     pub(crate) front: Option<(String, String)>,
     pub(crate) sm: bool,
     pub(crate) auto_grant: bool,
+    pub(crate) read_only: bool,
     pub(crate) client_info: ClientInfo,
+    pub(crate) provider: Option<Arc<dyn Fn() -> Result<ClientInfo> + Send + Sync>>,
 }
 
 #[derive(Clone, Default)]
@@ -525,10 +527,28 @@ pub struct ClientInfo {
     pub system_info: Option<String>,
 }
 
+impl ClientInfo {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self
+            .app_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return invalid("ClientInfo 的 app_id 不能为空");
+        }
+        if let Some(system) = &self.system_info
+            && (self.app_id.is_none() || system.trim().is_empty())
+        {
+            return invalid("提供 system_info 时须同时提供 app_id，且两者均非空");
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Debug for ClientInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientInfo")
-            .field("mac_address", &self.mac_address)
+            .field("mac_address", &self.mac_address.as_ref().map(|_| ".."))
             .field("app_id", &self.app_id)
             .field("system_info", &self.system_info.as_ref().map(|_| ".."))
             .finish()
@@ -559,7 +579,12 @@ impl TradingAccount {
             front: None,
             sm: false,
             auto_grant: true,
-            client_info: ClientInfo::default(),
+            read_only: false,
+            client_info: ClientInfo {
+                app_id: Some("SHINNY_TQ_1.0".into()),
+                ..ClientInfo::default()
+            },
+            provider: None,
         };
         Ok(Self::from_setup(AccountSetup::Broker(setup)))
     }
@@ -666,7 +691,28 @@ impl TradingAccount {
     }
 
     pub fn with_client_info(self, info: ClientInfo) -> Result<Self> {
-        self.with_broker("with_client_info", |b| b.client_info = info)
+        info.validate()?;
+        self.with_broker("with_client_info", |b| {
+            b.client_info = info;
+            b.provider = None;
+        })
+    }
+
+    pub fn with_client_info_provider(
+        self,
+        provider: impl Fn() -> Result<ClientInfo> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        self.with_broker("with_client_info_provider", |b| {
+            b.provider = Some(Arc::new(provider))
+        })
+    }
+
+    pub fn read_only(self) -> Result<Self> {
+        self.with_broker("read_only", |b| b.read_only = true)
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        matches!(&*self.setup, AccountSetup::Broker(b) if b.read_only)
     }
 }
 impl fmt::Debug for TradingAccount {
@@ -719,6 +765,7 @@ macro_rules! same_by_eq {
     ($($t:ty),* $(,)?) => { $( impl Same for $t { fn same(&self, other: &Self) -> bool { self == other } } )* };
 }
 same_by_eq!(
+    bool,
     i64,
     Option<i64>,
     Option<bool>,
@@ -744,6 +791,7 @@ macro_rules! placeholder {
     ($($t:ty => $v:expr),* $(,)?) => { $( impl Placeholder for $t { fn placeholder() -> Self { $v } } )* };
 }
 placeholder!(
+    bool => false,
     f64 => 0.0,
     i64 => 0,
     Option<f64> => None,
@@ -878,6 +926,7 @@ macro_rules! live_model {
         $(#[$meta:meta])*
         pub struct $name:ident : $field:ident {
             identity { $( $(#[$idoc:meta])* pub $id:ident : $idty:ty, )* }
+            $(wire_state $state:ident : $state_ty:ty;)?
             values { $( $(#[$fdoc:meta])* $variant:ident = $wire:literal, $dec:ident => pub $fname:ident : $fty:ty, )* }
             derived { $( $(#[$ddoc:meta])* $dvariant:ident = $dname:literal => $dmethod:ident, )* }
         }
@@ -887,6 +936,7 @@ macro_rules! live_model {
         pub struct $name {
             $( $(#[$idoc])* pub $id: $idty, )*
             $( $(#[$fdoc])* pub $fname: $fty, )*
+            $(pub(crate) $state: $state_ty,)?
         }
 
         #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -944,7 +994,7 @@ macro_rules! live_model {
 
         impl $name {
             pub(crate) fn placeholder($( $id: $idty ),*) -> Self {
-                Self { $( $id, )* $( $fname: Placeholder::placeholder(), )* }
+                Self { $( $id, )* $( $fname: Placeholder::placeholder(), )* $($state: Default::default(),)? }
             }
         }
 
@@ -966,6 +1016,7 @@ macro_rules! live_model {
                 Self::placeholder($( self.$id.clone() ),*)
             }
             fn same_field(&self, other: &Self, field: $field) -> bool {
+                $(if !self.$state.same(&other.$state,field) {return false;})?
                 match field {
                     $( $field::$variant => Same::same(&self.$fname, &other.$fname), )*
                     $( $field::$dvariant => self.$dmethod() == other.$dmethod(), )*
@@ -1185,6 +1236,7 @@ live_model! {
             pub order_id: OrderId,
             pub symbol: Symbol,
         }
+        wire_state repr: OrderRepr;
         values {
             ExchangeOrderId = "exchange_order_id", string => pub exchange_order_id: String,
             Direction = "direction", direction => pub direction: Direction,
@@ -1200,6 +1252,7 @@ live_model! {
             LastMsg = "last_msg", string => pub last_msg: String,
             Status = "status", status => pub status: OrderStatus,
             TradePrice = "trade_price", price => pub trade_price: Option<f64>,
+            IsSwapOrder = "is_swap_order", flag => pub is_swap_order: bool,
         }
         derived {
             IsDead = "is_dead" => is_dead,
@@ -1209,7 +1262,47 @@ live_model! {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OrderRepr {
+    deleted: u32,
+    zero: bool,
+}
+
+impl OrderRepr {
+    fn same(&self, other: &Self, field: OrderField) -> bool {
+        (self.deleted ^ other.deleted) & (1 << field as u16) == 0
+            && (field != OrderField::OffsetLeg2 || self.zero == other.zero)
+    }
+
+    pub(crate) fn apply(&mut self, node: &Node<'_>) {
+        for (key, value) in node.as_obj().unwrap_or_default() {
+            let Some(field) = OrderField::from_name(key) else {
+                continue;
+            };
+            if field.is_derived() {
+                continue;
+            }
+            let bit = 1 << field as u16;
+            if *value == Node::Null {
+                self.deleted |= bit;
+            } else {
+                self.deleted &= !bit;
+            }
+            if field == OrderField::OffsetLeg2 {
+                self.zero = matches!(value, Node::Int(0));
+            }
+        }
+    }
+}
+
 impl Order {
+    pub fn field_deleted(&self, field: OrderField) -> bool {
+        self.repr.deleted & (1 << field as u16) != 0
+    }
+    pub fn offset_leg2_is_zero(&self) -> bool {
+        self.repr.zero
+    }
+
     pub fn is_dead(&self) -> bool {
         self.status == OrderStatus::Finished
     }
@@ -1253,6 +1346,7 @@ macro_rules! grouped_model {
                     $( $gvariant:ident = $gfwire:literal, $gdec:ident => $gfname:ident : $gfty:ty, )*
                 }
             )* }
+            reported { $( $rvariant:ident = $rwire:literal => $rname:ident, )* }
         }
     ) => {
         $(
@@ -1267,6 +1361,10 @@ macro_rules! grouped_model {
             $( pub $id: $idty, )*
             $( pub $fname: $fty, )*
             $( pub $gname: $gty, )*
+            $(
+                #[doc = concat!("回报中的 `", $rwire, "`，原型默认为空串，显式 null 删除后为 None。")]
+                pub $rname: Option<String>,
+            )*
         }
 
         #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -1274,14 +1372,18 @@ macro_rules! grouped_model {
         pub enum $field {
             $( $variant, )*
             $( $( $gvariant, )* )*
+            $( $rvariant, )*
         }
 
         impl $field {
-            pub const ALL: &'static [$field] = &[ $( $field::$variant, )* $( $( $field::$gvariant, )* )* ];
+            pub const ALL: &'static [$field] = &[
+                $( $field::$variant, )* $( $( $field::$gvariant, )* )* $( $field::$rvariant, )*
+            ];
             pub fn name(self) -> &'static str {
                 match self {
                     $( $field::$variant => $wire, )*
                     $( $( $field::$gvariant => concat!($gwire, ".", $gfwire), )* )*
+                    $( $field::$rvariant => $rwire, )*
                 }
             }
             pub fn from_name(name: &str) -> Option<Self> {
@@ -1315,6 +1417,7 @@ macro_rules! grouped_model {
                     $( $id, )*
                     $( $fname: Placeholder::placeholder(), )*
                     $( $gname: $gty::default(), )*
+                    $( $rname: Some(String::new()), )*
                 }
             }
             pub(crate) const GROUPS: &'static [&'static str] = &[ $( $gwire, )* ];
@@ -1341,18 +1444,29 @@ macro_rules! grouped_model {
                 match field {
                     $( $field::$variant => Same::same(&self.$fname, &other.$fname), )*
                     $( $( $field::$gvariant => Same::same(&self.$gname.$gfname, &other.$gname.$gfname), )* )*
+                    $( $field::$rvariant => self.$rname == other.$rname, )*
                 }
             }
             fn copy_field(&mut self, src: &Self, field: $field) {
                 match field {
                     $( $field::$variant => self.$fname.clone_from(&src.$fname), )*
                     $( $( $field::$gvariant => self.$gname.$gfname.clone_from(&src.$gname.$gfname), )* )*
+                    $( $field::$rvariant => self.$rname.clone_from(&src.$rname), )*
                 }
             }
             fn decode_field(&mut self, field: $field, node: &Node<'_>) -> Result<()> {
+                if *node == Node::Null {
+                    match field {
+                        $( $field::$variant => self.$fname = None, )*
+                        $( $( $field::$gvariant => self.$gname.$gfname = None, )* )*
+                        $( $field::$rvariant => self.$rname = None, )*
+                    }
+                    return Ok(());
+                }
                 match field {
                     $( $field::$variant => wire::$dec(&mut self.$fname, node, $wire)?, )*
                     $( $( $field::$gvariant => wire::$gdec(&mut self.$gname.$gfname, node, $gfwire)?, )* )*
+                    $( $field::$rvariant => wire::string(self.$rname.get_or_insert_default(), node, $rwire)?, )*
                 }
                 Ok(())
             }
@@ -1383,6 +1497,10 @@ grouped_model! {
                 TradePositionRatioTradePositionRatioLimit = "trade_position_ratio_limit", price => trade_position_ratio_limit: Option<f64>,
             }
         }
+        reported {
+            UserId = "user_id" => reported_user_id,
+            ExchangeId = "exchange_id" => reported_exchange_id,
+        }
     }
 }
 
@@ -1412,6 +1530,11 @@ grouped_model! {
                 TradePositionRatioTradePositionRatio = "trade_position_ratio", price => trade_position_ratio: Option<f64>,
                 TradePositionRatioRejectedCount = "rejected_count", int => rejected_count: Option<i64>,
             }
+        }
+        reported {
+            UserId = "user_id" => reported_user_id,
+            ExchangeId = "exchange_id" => reported_exchange_id,
+            InstrumentId = "instrument_id" => reported_instrument_id,
         }
     }
 }

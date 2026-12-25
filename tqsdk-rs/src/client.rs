@@ -476,6 +476,14 @@ impl TqApi {
         Ok(status)
     }
 
+    pub async fn get_settlement_info(
+        &mut self,
+        account: &TradingAccount,
+        day: TradingDay,
+    ) -> Result<Arc<str>> {
+        self.run_op(statement_op(account.key().clone(), day)).await
+    }
+
     pub async fn preview_order(&mut self, request: OrderPreviewRequest) -> Result<OrderPreview> {
         self.run_op(preview_op(request)).await
     }
@@ -692,6 +700,14 @@ fn history_op<T: crate::model::SeriesSchema>(request: HistoryRequest) -> Op<Hist
         Limit::Unbounded,
         move |c| c.begin_history(request),
         |c, id| c.take_history::<T>(id),
+    )
+}
+
+fn statement_op(account: AccountKey, day: TradingDay) -> Op<Arc<str>> {
+    Op::new(
+        Limit::Fixed(Duration::from_secs(30)),
+        move |c| c.begin_settlement_info(&account, day),
+        TqCore::take_settlement_info,
     )
 }
 
@@ -1542,6 +1558,12 @@ impl TradeClient {
 
     pub async fn open_observation(&self, spec: ObservationSpec) -> Result<ObservationWindow> {
         self.shared.open_observation(spec).await
+    }
+
+    pub async fn get_settlement_info(&self, day: TradingDay) -> Result<Arc<str>> {
+        self.shared
+            .run_op(statement_op(self.account.clone(), day))
+            .await
     }
 
     pub async fn preview_order(&self, request: OrderPreviewRequest) -> Result<OrderPreview> {

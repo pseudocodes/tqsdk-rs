@@ -90,6 +90,25 @@ impl<'a> Node<'a> {
     }
 }
 
+impl From<Node<'_>> for serde_json::Value {
+    fn from(node: Node<'_>) -> Self {
+        match node {
+            Node::Null => Self::Null,
+            Node::Bool(b) => b.into(),
+            Node::Int(i) => i.into(),
+            Node::UInt(i) => i.into(),
+            Node::Float(f) => f.into(),
+            Node::Str(s) => s.into_owned().into(),
+            Node::Arr(a) => Self::Array(a.into_iter().map(Self::from).collect()),
+            Node::Obj(o) => Self::Object(
+                o.into_iter()
+                    .map(|(k, v)| (k.into_owned(), v.into()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     pub(crate) max_packet_bytes: usize,
@@ -211,7 +230,7 @@ impl<'de> Visitor<'de> for NodeSeed<'_> {
     }
 }
 
-fn duplicate_key<'e>(entries: &'e [(Cow<'_, str>, Node<'_>)]) -> Option<&'e str> {
+pub(crate) fn duplicate_key<'e>(entries: &'e [(Cow<'_, str>, Node<'_>)]) -> Option<&'e str> {
     if entries.len() <= 16 {
         for (i, (k, _)) in entries.iter().enumerate() {
             if entries[..i].iter().any(|(p, _)| p == k) {
@@ -342,6 +361,14 @@ pub(crate) mod wire {
 
     pub(crate) fn required_price(out: &mut f64, node: &Node<'_>, name: &str) -> Result<()> {
         *out = number(node, name)?;
+        Ok(())
+    }
+
+    pub(crate) fn flag(out: &mut bool, node: &Node<'_>, name: &str) -> Result<()> {
+        let Node::Bool(value) = node else {
+            return mismatch(name, node);
+        };
+        *out = *value;
         Ok(())
     }
 
@@ -503,10 +530,10 @@ pub(crate) mod wire {
         Ok(())
     }
     pub(crate) fn offset_leg2(out: &mut Option<Offset>, node: &Node<'_>, name: &str) -> Result<()> {
-        *out = if node.as_str() == Some("") {
-            None
-        } else {
-            Some(lookup(OFFSET, node, name)?)
+        *out = match node {
+            Node::Int(0) => None,
+            Node::Str(text) if text.is_empty() => None,
+            _ => Some(lookup(OFFSET, node, name)?),
         };
         Ok(())
     }
