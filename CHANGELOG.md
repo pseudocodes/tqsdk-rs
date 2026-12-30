@@ -2,6 +2,33 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## 0.3.2 - 2026-12-30
+
+加入本地快照回测与固定委托回放，普通回测提速。公开接口只有新增，0.3.1 的代码不需要修改。
+
+### 新增
+
+- **本地快照回测**：`component::OfflineCase::open(dir)` 读入并校验一份本地快照，`Session::offline(options, accounts, case)` 用它代替天勤的行情服务做回测，不联网、不登录。`options.core.backtest` 必须给出回测区间，账户只能是本地模拟账户。`OfflineCase` 可以在多个会话之间共享。
+  - 快照是一个目录：`manifest.json` 记录每个序列的合约、周期、首行号、行数和各文件的 SHA-256；每个序列一个子目录，每列一个文件，按行存放小端的 i64 或 f64，没有文件头；某列部分缺失时另有一个每行 1 字节的 `.valid` 文件。合约信息、节假日表和主连表与线上应答的形状相同。`OfflineCase::columns(duration_ns)` 给出一个序列可以有的列与类型，周期为 0 时是 Tick。tqsdk-rs-pyo3 的 `tqsdk_rs.ext.prepare_case` 可以从 DataFrame 或 Parquet 生成快照。
+  - 回测请求的窗口早于快照的首行，或请求了快照里没有的合约、周期时，返回 `InvalidRequest` 并写明缺少什么。
+- **固定委托回放**：`component::replay_orders(case, run, commands)` 在本地快照上按事先给定的委托和撤单指令回测一个合约，返回每条指令的命令号与轮次、每笔委托的终态与成交价、逐日结算记录和统计报告（`ReplayResult`）。撮合、冻结、手续费、重估和日结与 `TqSim` 相同。参数见 `ReplayRun`；指令是 `ReplayCommand`（`ReplayAction::Insert` 或 `Cancel`），`ReplayCommand::from_wire` 可以用协议里的取值构造。适合信号不依赖账户回报的策略。
+- `CommandId::get()`：命令号的数值。
+
+### 变更
+
+- **KQ 指数的保证金与手续费**：本地模拟账户在 KQ 指数合约就绪时，沿主连取一次标的的每手保证金和手续费，之后主连换月也不再改变，与 tqsdk-python 的 `BaseSim._quote_handler` 一致。之前每次更新账本报价时都重新查找，换月后改用新标的的值；新标的还没有合约信息时保证金为 NaN，新委托被拒。
+- **事件源结束**：传输的 `next_event` 返回 `Ok(None)` 或错误时，`Session` 把所有来源置为终态，之后每次 `pump` 都返回同一个错误（`Ok(None)` 对应 `Error::Connection("事件源已结束")`）。之前这两种结果会被丢弃。内置的 WebSocket 传输只在被丢弃时返回 `Ok(None)`，联网使用的行为不变。
+
+### 性能
+
+普通回测保留逐轮 `wait_update` 和本地模拟撮合，下面这些改动默认生效，回测结果不变：
+
+- 当前历史页校验通过后就发出下一页的请求，下一页的网络等待与当前页的计算重叠。
+- 日内整分钟的 K 线行按合约、周期和行号保存为紧凑的数值行；同一合约同一时刻的多个周期合成一批，在同一次事务里接纳。
+- 模拟账户在合约属性和费率不变时只刷新动态报价；账户、持仓、委托和成交按字段写入并比较变化；成交均价与暂存成交按账户和委托号建索引；检查点不再复制当日成交；委托集合的成员逐项维护，不再每次下单后整份重建。
+
+tqsdk-python 教程回测（DCE.m1901，79,907 轮，本机回放录制的真实行情，macOS arm64，中位数）：用 Rust 写的同一策略，进程墙钟 7.5 s → 1.9 s，峰值内存 212 → 147 MiB；同期 tqsdk-python 3.10.6 为 58.2 s。两版的输出都与原版相同（原版因数据回收多打印的两处除外）。
+
 ## 0.3.1 - 2026-12-25
 
 业务行为改以 [tqsdk-python](https://github.com/shinnytech/tqsdk-python) 3.10.6 为基准，修复了期货柜台登录卡住的问题，并加入 3.10.5、3.10.6 的新接口。

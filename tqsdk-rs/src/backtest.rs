@@ -1,12 +1,17 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
 use crate::model::{Error, Result, TradingDay};
 use crate::query::ContinuousTable;
 
+mod history;
+pub(crate) mod minute;
+use minute::{Bar, Minute, MinuteBatch};
+
 const DAY_NS: i64 = 86_400_000_000_000;
-const MINUTE_NS: i64 = 60_000_000_000;
+pub(crate) const MINUTE_NS: i64 = 60_000_000_000;
 const EPOCH_1990_NS: i64 = 631_123_200_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,9 +151,15 @@ fn f(v: Option<&Value>) -> f64 {
 #[derive(Clone, Debug)]
 struct Event {
     timestamp: i64,
-    diff: Value,
+    diff: EventDiff,
     item: Option<Value>,
     when: When,
+}
+
+#[derive(Clone, Debug)]
+enum EventDiff {
+    Ready(Value),
+    Minute(Bar),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +176,11 @@ enum GenState {
         right_id: i64,
         last_id: i64,
     },
+    MinuteClose {
+        right_id: i64,
+        last_id: i64,
+        row: minute::Row,
+    },
     Close {
         right_id: i64,
         last_id: i64,
@@ -177,14 +193,19 @@ enum GenState {
 struct Cursor {
     ins: String,
     dur: i64,
-    chart_ids: BTreeSet<String>,
-    chart_a: String,
-    chart_b: String,
-    chart_info: Value,
+    charts: Arc<CursorCharts>,
     current_id: Option<i64>,
     state: GenState,
     head: Option<Event>,
     finished: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CursorCharts {
+    ids: BTreeSet<String>,
+    a: String,
+    b: String,
+    info: Value,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -250,6 +271,13 @@ struct Timeline {
 type RangeSet = Vec<(i64, i64)>;
 
 fn range_union(rs: &mut RangeSet, (start, end): (i64, i64)) {
+    if let Some(last) = rs.last_mut()
+        && last.0 <= start
+        && start <= last.1
+    {
+        last.1 = last.1.max(end);
+        return;
+    }
     let mut merged = (start, end);
     let mut out = Vec::with_capacity(rs.len() + 1);
     for &(a, b) in rs.iter() {
@@ -282,6 +310,9 @@ fn range_difference(a: &RangeSet, b: &RangeSet) -> RangeSet {
 }
 
 pub(crate) enum Prepared {
+    Prefetch,
+    Finished,
+    Minute(MinuteBatch),
     NeedData,
     Idle,
     Batch {
@@ -315,6 +346,7 @@ pub(crate) struct BacktestDriver {
     max_batch_rows: usize,
     pub(crate) phase: BacktestPhase,
     store: Value,
+    minutes: history::MinutePages,
     infos: HashMap<String, Info>,
     info_order: Vec<String>,
     tl: Timeline,
@@ -351,6 +383,7 @@ impl BacktestDriver {
             max_batch_rows,
             phase: BacktestPhase::Preparing,
             store: json!({}),
+            minutes: history::MinutePages::default(),
             infos: HashMap::new(),
             info_order: Vec::new(),
             tl: Timeline {
@@ -395,8 +428,78 @@ impl BacktestDriver {
         self.tl.current_dt
     }
 
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub(crate) fn seek_before_first_order(&mut self, id: i64) -> Option<()> {
+        if self.saved.is_some()
+            || self.tl.batch.is_some()
+            || !self.tl.diffs.is_empty()
+            || !self.tl.ops.is_empty()
+            || self.tl.pending_peek
+        {
+            return None;
+        }
+        let [cursor] = self.tl.cursors.as_mut_slice() else {
+            return None;
+        };
+        if cursor.finished
+            || cursor.dur != MINUTE_NS
+            || cursor.current_id? >= id
+            || cursor.head.as_ref()?.when != When::Close
+        {
+            return None;
+        }
+        *Arc::make_mut(&mut cursor.charts)
+            .info
+            .get_mut("left_kline_id")? = Value::from(id);
+        cursor.current_id = Some(id);
+        cursor.head = None;
+        cursor.state = GenState::Waiting;
+        self.md_out.push(cursor.charts.info.clone());
+        Some(())
+    }
+
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub(crate) fn replay_tick(&self, symbol: &str, last_ns: i64) -> Option<f64> {
+        let [cursor] = self.tl.cursors.as_slice() else {
+            return None;
+        };
+        let (days, table) = self.cont.as_ref()?;
+        if cursor.ins != symbol
+            || cursor.dur != MINUTE_NS
+            || crate::core::trading_day_start_ns(last_ns) > *days.last()?
+            || !self.stocks.is_empty()
+            || !self.pending_queries.is_empty()
+            || self
+                .infos
+                .values()
+                .any(|info| info.class.as_deref() == Some("STOCK"))
+        {
+            return None;
+        }
+        let limits = crate::core::CoreOptions::default();
+        let mut budget = limits.max_packet_bytes.checked_sub(1 << 20)?;
+        for (cont, switches) in table.entries() {
+            let longest = switches
+                .iter()
+                .map(|(_, s)| s.as_str().len())
+                .max()
+                .unwrap_or(0);
+            if longest > limits.max_string_bytes {
+                return None;
+            }
+            budget = budget.checked_sub(64 + 6 * (cont.as_str().len() + longest))?;
+        }
+        for key in self.infos.keys() {
+            budget = budget.checked_sub(32 + 6 * key.len())?;
+        }
+        self.infos
+            .get(symbol)?
+            .price_tick
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+
     pub(crate) fn status(&self) -> BacktestStatus {
-        let rows = count_rows(&self.store);
+        let rows = count_rows(&self.store) + self.minutes.len();
         BacktestStatus {
             phase: self.phase,
             spec: self.spec,
@@ -420,6 +523,16 @@ impl BacktestDriver {
 
     pub(crate) fn trading_day_start(&self) -> i64 {
         self.tl.trading_day_start
+    }
+
+    pub(crate) fn can_prefetch(&self) -> bool {
+        let Some((page, prefix)) = self.md_out.split_last() else {
+            return false;
+        };
+        page["aid"] == "set_chart"
+            && page.get("left_kline_id").is_some()
+            && page["ins_list"].as_str().is_some_and(|s| !s.is_empty())
+            && prefix.iter().all(|p| p["aid"] == "peek_message")
     }
 
     pub(crate) fn take_md_packets(&mut self) -> Vec<Value> {
@@ -464,12 +577,14 @@ impl BacktestDriver {
                 }
                 tl.ops.push_back(Op::SendDiff);
             }
-            Some("peek_message") => {
-                tl.ops.push_back(Op::Peek);
-                tl.ops.push_back(Op::SendDiff);
-            }
+            Some("peek_message") => self.on_peek(),
             _ => self.md_out.push(pack),
         }
+    }
+
+    pub(crate) fn on_peek(&mut self) {
+        self.tl.ops.push_back(Op::Peek);
+        self.tl.ops.push_back(Op::SendDiff);
     }
 
     pub(crate) fn reserve(&mut self, ins: &str, dur: i64) -> Result<()> {
@@ -519,20 +634,26 @@ impl BacktestDriver {
             .cursors
             .iter()
             .filter(|c| !c.finished)
-            .map(|c| c.chart_info.clone());
+            .map(|c| c.charts.info.clone());
         self.md_out.extend(pages);
     }
 
-    pub(crate) fn on_md_packet(&mut self, pack: &Value) -> Result<()> {
+    pub(crate) fn on_md_packet(&mut self, pack: crate::protocol::Node<'_>) -> Result<()> {
+        use crate::protocol::Node;
         self.md_out.push(json!({"aid": "peek_message"}));
-        if pack["aid"] != "rtn_data" {
+        if pack.get("aid").and_then(Node::as_str) != Some("rtn_data") {
             return Ok(());
         }
-        let Some(data) = pack["data"].as_array() else {
+        let Node::Obj(fields) = pack else {
+            unreachable!("已读取 aid")
+        };
+        let Some((_, Node::Arr(data))) = fields.into_iter().find(|(k, _)| k == "data") else {
             return Err(Error::Protocol("rtn_data 缺少数组字段 data".into()));
         };
         let mut recv_quotes = false;
-        for d in data {
+        for mut element in data {
+            self.minutes.collect(&mut self.store, &mut element);
+            let d = Value::from(element);
             for id in d
                 .get("charts")
                 .and_then(Value::as_object)
@@ -543,14 +664,14 @@ impl BacktestDriver {
                     .tl
                     .cursors
                     .iter()
-                    .any(|c| !c.finished && (c.chart_a == *id || c.chart_b == *id));
+                    .any(|c| !c.finished && (c.charts.a == *id || c.charts.b == *id));
                 if live {
                     self.pages_received += 1;
                 } else {
                     self.stale_pages += 1;
                 }
             }
-            merge(&mut self.store, d);
+            merge(&mut self.store, &d);
             let store = &self.store;
             self.pending_queries.retain(|q| {
                 let id = q["query_id"].as_str().unwrap_or_default();
@@ -767,7 +888,7 @@ impl BacktestDriver {
         Ok(Value::Object(quotes))
     }
 
-    pub(crate) fn prepare(&mut self, host_pending: bool) -> Result<Prepared> {
+    pub(crate) fn prepare(&mut self, host_pending: bool, prefetch: bool) -> Result<Prepared> {
         if self.saved.is_none() {
             self.saved = Some(self.tl.clone());
         }
@@ -802,6 +923,9 @@ impl BacktestDriver {
                 }
                 return Ok(Prepared::Idle);
             };
+            if prefetch && matches!(op, Op::SendDiff) && self.can_prefetch() {
+                return Ok(Prepared::Prefetch);
+            }
             match self.run_op(op)? {
                 Progress::Done => {
                     self.tl.ops.pop_front();
@@ -910,7 +1034,7 @@ impl BacktestDriver {
                     .find(|c| c.ins == ins && c.dur == dur)
                 {
                     if let Some(id) = chart_id {
-                        c.chart_ids.insert(id);
+                        Arc::make_mut(&mut c.charts).ids.insert(id);
                     }
                     return Ok(Progress::Done);
                 }
@@ -957,10 +1081,12 @@ impl BacktestDriver {
         self.tl.cursors.push(Cursor {
             ins,
             dur,
-            chart_ids: chart_id.into_iter().collect(),
-            chart_a: a,
-            chart_b: b,
-            chart_info,
+            charts: Arc::new(CursorCharts {
+                ids: chart_id.into_iter().collect(),
+                a,
+                b,
+                info: chart_info,
+            }),
             current_id: None,
             state: GenState::Waiting,
             head: None,
@@ -975,6 +1101,10 @@ impl BacktestDriver {
             .iter()
             .position(|c| c.ins == key.0 && c.dur == key.1)
             .expect("游标存在");
+        self.fetch_at(i)
+    }
+
+    fn fetch_at(&mut self, i: usize) -> Result<bool> {
         if self.tl.cursors[i].finished || self.tl.cursors[i].head.is_some() {
             return Ok(true);
         }
@@ -984,6 +1114,7 @@ impl BacktestDriver {
         let next = step_cursor(
             &mut self.tl.cursors[i],
             &self.store,
+            &self.minutes,
             end,
             width,
             current_dt,
@@ -1016,6 +1147,12 @@ impl BacktestDriver {
             });
         }
         match self.generator_diffs()? {
+            Gen::Minute(minute) => {
+                self.tl.batch = None;
+                self.tl.pending_peek = false;
+                self.tl.send_count += 1;
+                return Ok(Progress::Send(Prepared::Minute(minute)));
+            }
             Gen::Blocked => return Ok(Progress::Blocked),
             Gen::Finished => {
                 self.tl.batch = None;
@@ -1072,11 +1209,29 @@ impl BacktestDriver {
         let data = std::mem::take(&mut self.tl.diffs);
         self.tl.pending_peek = false;
         let report = self.tl.current_dt >= self.spec.end_ns;
+        let mut packet = Map::new();
+        packet.insert("aid".into(), Value::String("rtn_data".into()));
+        packet.insert("data".into(), Value::Array(data));
         Ok(Progress::Send(Prepared::Batch {
-            packet: json!({"aid": "rtn_data", "data": data}),
+            packet: Value::Object(packet),
             report,
             finishing: false,
         }))
+    }
+
+    fn sent_ranges(&mut self, symbol: &str, duration: i64) -> &mut RangeSet {
+        let at = self
+            .tl
+            .sent_to_api
+            .iter()
+            .position(|(k, _)| k.0 == symbol && k.1 == duration)
+            .unwrap_or_else(|| {
+                self.tl
+                    .sent_to_api
+                    .push(((symbol.to_owned(), duration), Vec::new()));
+                self.tl.sent_to_api.len() - 1
+            });
+        &mut self.tl.sent_to_api[at].1
     }
 
     fn record_sent(&mut self, diff: &Value) {
@@ -1085,21 +1240,14 @@ impl BacktestDriver {
         };
         for (symbol, durs) in klines {
             for (dur, serial) in durs.as_object().into_iter().flatten() {
-                let key = (symbol.clone(), dur.parse::<i64>().unwrap_or_default());
-                let at = match self.tl.sent_to_api.iter().position(|(k, _)| *k == key) {
-                    Some(at) => at,
-                    None => {
-                        self.tl.sent_to_api.push((key, Vec::new()));
-                        self.tl.sent_to_api.len() - 1
-                    }
-                };
+                let ranges = self.sent_ranges(symbol, dur.parse::<i64>().unwrap_or_default());
                 let ids = serial
                     .get("data")
                     .and_then(Value::as_object)
                     .into_iter()
                     .flatten();
                 for id in ids.filter_map(|(id, _)| id.parse::<i64>().ok()) {
-                    range_union(&mut self.tl.sent_to_api[at].1, (id, id + 1));
+                    range_union(ranges, (id, id + 1));
                 }
             }
         }
@@ -1203,6 +1351,7 @@ impl BacktestDriver {
     }
 
     fn generator_diffs(&mut self) -> Result<Gen> {
+        let mut earlier: Vec<Minute> = Vec::new();
         loop {
             if let Some(key) = self.tl.batch.as_ref().and_then(|b| b.fetching.clone()) {
                 if !self.fetch(&key)? {
@@ -1241,28 +1390,105 @@ impl BacktestDriver {
                 self.tl.current_dt = timestamp;
             }
             let event = self.tl.cursors[i].head.take().expect("有队首");
-            self.record_sent(&event.diff);
-            self.tl.diffs.push(event.diff);
             let key = (self.tl.cursors[i].ins.clone(), self.tl.cursors[i].dur);
-            let helper = Helper {
-                key: key.clone(),
-                timestamp,
-                item: event.item,
-                when: event.when,
-                is_before_current_dt: is_before,
+            let (diff, item) = match event.diff {
+                EventDiff::Ready(value) => (value, event.item),
+                EventDiff::Minute(bar) => {
+                    let raw = bar.row;
+                    let tick = self
+                        .infos
+                        .get(&key.0)
+                        .and_then(|info| info.price_tick)
+                        .unwrap_or(f64::NAN);
+                    let min = self.tl.quotes.get(&key.0).map_or(0, |q| q.min_duration);
+                    let minute = Minute::new(
+                        key.clone(),
+                        min,
+                        bar,
+                        event.when,
+                        timestamp,
+                        self.view_width,
+                        tick,
+                    );
+                    if self.tl.diffs.is_empty()
+                        && !is_before
+                        && !self.tl.is_first_send
+                        && timestamp <= self.tl.trading_day_end
+                        && timestamp < self.spec.end_ns
+                        && self.tl.send_count < 10000
+                        && earlier.len() < self.max_batch_rows
+                        && min > 0
+                        && minute.regular()
+                        && earlier.first().is_none_or(|m| m.symbol == minute.symbol)
+                        && self.fetch_at(i)?
+                        && self.tl.cursors[i]
+                            .head
+                            .as_ref()
+                            .is_none_or(|next| next.timestamp > timestamp)
+                    {
+                        if self
+                            .tl
+                            .cursors
+                            .iter()
+                            .any(|c| c.head.as_ref().is_some_and(|e| e.timestamp == timestamp))
+                        {
+                            earlier.push(minute);
+                            continue;
+                        }
+                        let batch = MinuteBatch::finish(earlier, minute);
+                        for m in batch.rows() {
+                            range_union(self.sent_ranges(&m.symbol, m.duration), (m.id, m.id + 1));
+                        }
+                        self.tl
+                            .quotes
+                            .get_mut(&key.0)
+                            .expect("已登记")
+                            .sended_init_quote = true;
+                        return Ok(Gen::Minute(batch));
+                    }
+                    (
+                        minute.kline_value(),
+                        Some(serde_json::to_value(raw).expect("分钟行")),
+                    )
+                }
             };
-            let batch = self.tl.batch.as_mut().expect("在准备");
-            match batch.helpers.iter_mut().find(|h| h.key == key) {
-                Some(h) => *h = helper,
-                None => batch.helpers.push(helper),
+            for m in earlier.drain(..) {
+                let prev = Helper {
+                    key: (m.symbol.clone(), m.duration),
+                    timestamp: m.time,
+                    item: Some(serde_json::to_value(m.row).expect("分钟行")),
+                    when: if m.opening { When::Open } else { When::Close },
+                    is_before_current_dt: false,
+                };
+                self.append_event(m.kline_value(), prev);
             }
-            batch.fetching = Some(key);
+            self.append_event(
+                diff,
+                Helper {
+                    key: key.clone(),
+                    timestamp,
+                    item,
+                    when: event.when,
+                    is_before_current_dt: is_before,
+                },
+            );
+            self.tl.batch.as_mut().expect("在准备").fetching = Some(key);
         }
         let none_left = self.tl.cursors.iter().all(|c| c.finished);
         if self.tl.had_any_generator && none_left && self.tl.diffs.is_empty() {
             return Ok(Gen::Finished);
         }
         Ok(Gen::Done)
+    }
+
+    fn append_event(&mut self, diff: Value, helper: Helper) {
+        self.record_sent(&diff);
+        self.tl.diffs.push(diff);
+        let helpers = &mut self.tl.batch.as_mut().expect("在准备").helpers;
+        match helpers.iter_mut().find(|h| h.key == helper.key) {
+            Some(h) => *h = helper,
+            None => helpers.push(helper),
+        }
     }
 
     fn quote_diffs(&mut self, helpers: &[Helper]) {
@@ -1324,6 +1550,7 @@ enum Progress {
 }
 
 enum Gen {
+    Minute(MinuteBatch),
     Done,
     Blocked,
     Finished,
@@ -1423,21 +1650,38 @@ fn kline_quote_diffs(
 fn step_cursor(
     c: &mut Cursor,
     store: &Value,
+    minutes: &history::MinutePages,
     end: i64,
     width: i64,
     current_dt: i64,
     out: &mut Vec<Value>,
 ) -> Result<Next> {
-    let ins = c.ins.clone();
-    let symbols: Vec<&str> = ins.split(',').collect();
+    let ins = c.ins.as_str();
+    let legs;
+    let symbols: &[&str] = if ins.contains(',') {
+        legs = ins.split(',').collect::<Vec<_>>();
+        &legs
+    } else {
+        std::slice::from_ref(&ins)
+    };
     let dur = c.dur;
-    let dur_key = dur.to_string();
+    let dur_key = std::cell::OnceCell::new();
     let serial = |s: &str| {
         if dur == 0 {
             path(store, &["ticks", s])
         } else {
-            path(store, &["klines", s, &dur_key])
+            path(
+                store,
+                &["klines", s, dur_key.get_or_init(|| dur.to_string())],
+            )
         }
+    };
+    let raw_row = |s: &str, id: i64| serial(s).and_then(|v| path(v, &["data", &id.to_string()]));
+    let row_value = |s: &str, id: i64| {
+        minutes
+            .get(s, dur, id)
+            .map(|r| r.original())
+            .or_else(|| raw_row(s, id).cloned())
     };
     loop {
         match c.state.clone() {
@@ -1446,7 +1690,7 @@ fn step_cursor(
                 return Ok(Next::End);
             }
             GenState::Waiting => {
-                let id = c.chart_info["chart_id"]
+                let id = c.charts.info["chart_id"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
@@ -1455,7 +1699,8 @@ fn step_cursor(
                 };
                 let state = chart.get("state").and_then(Value::as_object);
                 let echoed = c
-                    .chart_info
+                    .charts
+                    .info
                     .as_object()
                     .expect("对象")
                     .iter()
@@ -1471,7 +1716,9 @@ fn step_cursor(
                     c.state = GenState::Done;
                     return Ok(Next::Event(Event {
                         timestamp: current_dt,
-                        diff: json!({"klines": {symbols[0]: {c.dur.to_string(): {"last_id": -1}}}}),
+                        diff: EventDiff::Ready(
+                            json!({"klines": {symbols[0]: {c.dur.to_string(): {"last_id": -1}}}}),
+                        ),
                         item: None,
                         when: When::Open,
                     }));
@@ -1484,18 +1731,43 @@ fn step_cursor(
                 if c.current_id.is_none() {
                     c.current_id = Some(left_id.max(0));
                 }
-                let next = if id == c.chart_a {
-                    c.chart_b.clone()
+                let charts = Arc::make_mut(&mut c.charts);
+                let next = if id == charts.a {
+                    charts.b.clone()
                 } else {
-                    c.chart_a.clone()
+                    charts.a.clone()
                 };
-                let info = c.chart_info.as_object_mut().expect("对象");
+                let info = charts.info.as_object_mut().expect("对象");
                 info.insert("chart_id".into(), Value::String(next));
                 info.insert("left_kline_id".into(), Value::from(right_id));
                 info.remove("focus_datetime");
                 info.remove("focus_position");
-                out.push(c.chart_info.clone());
+                out.push(charts.info.clone());
                 c.state = GenState::Reading { right_id, last_id };
+            }
+            GenState::MinuteClose {
+                right_id,
+                last_id,
+                row,
+            } => {
+                let id = c.current_id.expect("在读");
+                let timestamp = row.datetime + dur - 1000;
+                if timestamp > end {
+                    c.state = GenState::Done;
+                    continue;
+                }
+                c.current_id = Some(id + 1);
+                c.state = GenState::Reading { right_id, last_id };
+                return Ok(Next::Event(Event {
+                    timestamp,
+                    when: When::Close,
+                    item: None,
+                    diff: EventDiff::Minute(Bar {
+                        id,
+                        row,
+                        chart: None,
+                    }),
+                }));
             }
             GenState::Close {
                 right_id,
@@ -1524,10 +1796,7 @@ fn step_cursor(
                     else {
                         continue;
                     };
-                    let row = serial(s)
-                        .and_then(|v| path(v, &["data", &other.to_string()]))
-                        .cloned()
-                        .unwrap_or(json!({}));
+                    let row = row_value(s, other).unwrap_or_else(|| json!({}));
                     diff["klines"][*s] =
                         json!({c.dur.to_string(): {"data": {other.to_string(): row}}});
                 }
@@ -1535,7 +1804,7 @@ fn step_cursor(
                 c.state = GenState::Reading { right_id, last_id };
                 return Ok(Next::Event(Event {
                     timestamp,
-                    diff,
+                    diff: EventDiff::Ready(diff),
                     item: Some(item),
                     when: When::Close,
                 }));
@@ -1550,10 +1819,32 @@ fn step_cursor(
                     c.state = GenState::Waiting;
                     continue;
                 }
-                let Some(mut item) = serial(symbols[0])
-                    .and_then(|s| path(s, &["data", &id.to_string()]))
-                    .cloned()
-                else {
+                if history::intraday(dur)
+                    && symbols.len() == 1
+                    && c.charts.ids.len() <= 1
+                    && let Some(row) = minutes
+                        .get(symbols[0], dur, id)
+                        .map(|cached| cached.row)
+                        .or_else(|| minute::Row::read(raw_row(symbols[0], id)?))
+                {
+                    if row.datetime > end {
+                        c.state = GenState::Done;
+                        continue;
+                    }
+                    c.state = GenState::MinuteClose {
+                        right_id,
+                        last_id,
+                        row,
+                    };
+                    let chart = c.charts.ids.first().cloned();
+                    return Ok(Next::Event(Event {
+                        timestamp: row.datetime,
+                        when: When::Open,
+                        item: None,
+                        diff: EventDiff::Minute(Bar { id, row, chart }),
+                    }));
+                }
+                let Some(mut item) = row_value(symbols[0], id) else {
                     return Err(Error::Protocol(format!("{} 的历史页缺少第 {id} 行", c.ins)));
                 };
                 with_prototype(&mut item, c.dur == 0);
@@ -1572,7 +1863,7 @@ fn step_cursor(
                     c.current_id = Some(id + 1);
                     return Ok(Next::Event(Event {
                         timestamp: datetime,
-                        diff,
+                        diff: EventDiff::Ready(diff),
                         item: Some(item),
                         when: When::Tick,
                     }));
@@ -1592,7 +1883,8 @@ fn step_cursor(
                     "datetime": datetime, "open": open, "high": open, "low": open, "close": open,
                     "volume": 0, "open_oi": open_oi, "close_oi": open_oi}}}}}});
                 let charts: Map<String, Value> = c
-                    .chart_ids
+                    .charts
+                    .ids
                     .iter()
                     .map(|cid| {
                         (
@@ -1617,10 +1909,7 @@ fn step_cursor(
                     };
                     diff["klines"][symbols[0]][c.dur.to_string()]["binding"][*s] =
                         json!({id.to_string(): other});
-                    let row = serial(s)
-                        .and_then(|v| path(v, &["data", &other.to_string()]))
-                        .cloned()
-                        .unwrap_or(json!({}));
+                    let row = row_value(s, other).unwrap_or_else(|| json!({}));
                     let o = row.get("open").cloned().unwrap_or(Value::Null);
                     let ooi = row.get("open_oi").cloned().unwrap_or(Value::Null);
                     diff["klines"][*s] = json!({c.dur.to_string(): {"last_id": other, "data": {other.to_string(): {
@@ -1634,7 +1923,7 @@ fn step_cursor(
                 };
                 return Ok(Next::Event(Event {
                     timestamp,
-                    diff,
+                    diff: EventDiff::Ready(diff),
                     item: Some(item),
                     when: When::Open,
                 }));
@@ -1703,19 +1992,17 @@ fn finish_cursor(c: &mut Cursor, out: &mut Vec<Value>) {
     if c.finished {
         return;
     }
-    let info = c.chart_info.as_object_mut().expect("对象");
+    let charts = Arc::make_mut(&mut c.charts);
+    let info = charts.info.as_object_mut().expect("对象");
     info.insert("ins_list".into(), Value::String(String::new()));
-    out.push(c.chart_info.clone());
-    let current = c.chart_info["chart_id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let other = if current == c.chart_a {
-        c.chart_b.clone()
+    out.push(charts.info.clone());
+    let current = charts.info["chart_id"].as_str().unwrap_or_default();
+    let other = if current == charts.a {
+        charts.b.clone()
     } else {
-        c.chart_a.clone()
+        charts.a.clone()
     };
-    c.chart_info["chart_id"] = Value::String(other);
-    out.push(c.chart_info.clone());
+    charts.info["chart_id"] = Value::String(other);
+    out.push(charts.info.clone());
     c.finished = true;
 }

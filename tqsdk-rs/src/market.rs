@@ -379,7 +379,7 @@ impl Market {
         self.peek_queued = false;
     }
 
-    pub(crate) fn take_packets(&mut self) -> Vec<WirePacket> {
+    pub(crate) fn take_packets_and_peek(&mut self) -> (Vec<WirePacket>, bool) {
         let mut out = Vec::new();
         if self.quotes.len() != self.quotes_sent {
             let list: Vec<&str> = self.quotes.iter().map(Symbol::as_str).collect();
@@ -400,16 +400,11 @@ impl Market {
                 "view_width": chart.view_width,
             })));
         }
-        if self.peek_queued {
-            out.push(json(&serde_json::json!({"aid": "peek_message"})));
-        }
         self.quotes_sent = self.quotes.len();
         self.charts_out.clear();
-        if self.peek_queued {
-            self.peek_queued = false;
-            self.peek_pending = true;
-        }
-        out
+        let peek = std::mem::take(&mut self.peek_queued);
+        self.peek_pending |= peek;
+        (out, peek)
     }
 
     pub(crate) fn admit_quotes(
@@ -507,11 +502,12 @@ impl Market {
             let Some(expire) = staged.value.expire_datetime_ns.filter(|e| *e != 0) else {
                 continue;
             };
-            let mut next = staged.value.clone();
-            next.expire_rest_days = Some(cst_day(expire) - cst_day(wall));
-            let mut assigned = FieldMask::EMPTY;
-            assigned.insert(QuoteField::ExpireRestDays as u16);
-            staged.assign(next, assigned, false);
+            staged.assign_field(
+                QuoteField::ExpireRestDays,
+                |q| &mut q.expire_rest_days,
+                Some(cst_day(expire) - cst_day(wall)),
+                false,
+            );
         }
     }
 
@@ -611,16 +607,8 @@ impl Market {
         node: &Node<'_>,
         history: &Mirror,
     ) -> Result<()> {
-        let partition = self.partitions.get(&key).copied();
-        let tracked = history.tracks(&key);
         if *node == Node::Null {
-            if let Some(p) = partition {
-                reset(overlay(txn, candidate, p));
-                self.tick_break(txn, p, "分区被复位");
-            }
-            if tracked {
-                txn.history.series.push((key, SeriesEdit::Reset));
-            }
+            self.stage_partition(txn, candidate, key, SeriesEdit::Reset, history);
             return Ok(());
         }
         let Some(entries) = node.as_obj() else {
@@ -633,14 +621,6 @@ impl Market {
                 id => Some(id),
             });
         }
-        let store = self.read();
-        let margin = if tracked { 0 } else { self.margin };
-        let lower = partition.map(|p| {
-            let effective = last_id
-                .or_else(|| txn_last_id(txn, candidate, p))
-                .unwrap_or(store.partitions[p].last_id);
-            store.partitions[p].retention_lower(effective, store.widths(p), margin)
-        });
         let mut rows = Vec::new();
         let mut binding = None;
         for (name, value) in entries {
@@ -662,6 +642,53 @@ impl Market {
                 _ => txn.counters.unknown_fields += 1,
             }
         }
+        self.stage_partition(
+            txn,
+            candidate,
+            key,
+            SeriesEdit::Rows {
+                last_id,
+                rows,
+                binding,
+            },
+            history,
+        );
+        Ok(())
+    }
+
+    fn stage_partition(
+        &self,
+        txn: &mut Layer,
+        candidate: &Layer,
+        key: SeriesKey,
+        edit: SeriesEdit,
+        history: &Mirror,
+    ) {
+        let partition = self.partitions.get(&key).copied();
+        let tracked = history.tracks(&key);
+        let SeriesEdit::Rows {
+            last_id,
+            rows,
+            binding,
+        } = edit
+        else {
+            if let Some(p) = partition {
+                reset(overlay(txn, candidate, p));
+                self.tick_break(txn, p, "分区被复位");
+            }
+            if tracked {
+                txn.history.series.push((key, SeriesEdit::Reset));
+            }
+            return;
+        };
+        let store = self.read();
+        let margin = if tracked { 0 } else { self.margin };
+        let lower = partition.map(|p| {
+            let effective = last_id
+                .or_else(|| txn_last_id(txn, candidate, p))
+                .unwrap_or(store.partitions[p].last_id);
+            store.partitions[p].retention_lower(effective, store.widths(p), margin)
+        });
         if tracked {
             txn.history.series.push((
                 key.clone(),
@@ -676,7 +703,7 @@ impl Market {
             if !tracked {
                 txn.counters.rows_outside_retention += rows.len() as u64;
             }
-            return Ok(());
+            return;
         };
         let published = &store.partitions[p];
         let watched = self.tick_watch.contains(&p) && !candidate.fresh;
@@ -718,7 +745,91 @@ impl Market {
             self.tick_break(txn, p, &format!("修订指向本地已不保留的行 {id}"));
         }
         txn.counters.rows_outside_retention += outside;
+    }
+
+    pub(crate) fn admit_minute_row(
+        &self,
+        txn: &mut Layer,
+        candidate: &Layer,
+        symbol: &Symbol,
+        event: &crate::backtest::minute::Minute,
+        history: &Mirror,
+    ) -> Result<()> {
+        use crate::model::KlineField as K;
+        let row = event.row;
+        let fields = vec![
+            (K::Datetime as usize, Some(row.datetime as u64)),
+            (K::Open as usize, Some(row.open.value().to_bits())),
+            (K::High as usize, Some(row.high.value().to_bits())),
+            (K::Low as usize, Some(row.low.value().to_bits())),
+            (K::Close as usize, Some(row.close.value().to_bits())),
+            (K::Volume as usize, Some(row.volume as u64)),
+            (K::OpenOi as usize, Some((row.open_oi as f64).to_bits())),
+            (K::CloseOi as usize, Some((row.close_oi as f64).to_bits())),
+        ];
+        if let Some(chart) = event.chart.as_deref() {
+            self.admit_charts(
+                txn,
+                candidate,
+                &Node::Obj(vec![(
+                    chart.into(),
+                    Node::Obj(vec![
+                        ("left_id".into(), Node::Int(event.left)),
+                        ("right_id".into(), Node::Int(event.id)),
+                    ]),
+                )]),
+            )?;
+        }
+        let key = KlineKey::new(symbol.clone(), event.duration)?;
+        self.stage_partition(
+            txn,
+            candidate,
+            SeriesKey::Kline(key),
+            SeriesEdit::Rows {
+                last_id: event.opening.then_some(Some(event.id)),
+                rows: vec![(event.id, Some(fields))],
+                binding: event.opening.then(|| Some(Vec::new())),
+            },
+            history,
+        );
         Ok(())
+    }
+
+    pub(crate) fn minute_quote(
+        &self,
+        txn: &mut Layer,
+        candidate: &Layer,
+        tables: &Tables,
+        symbol: &Symbol,
+        book: (f64, f64),
+        first: Option<(i64, f64, i64)>,
+    ) {
+        use QuoteField as Q;
+        let q = txn
+            .quotes
+            .touch(symbol, &candidate.quotes, &tables.quotes, || {
+                Quote::placeholder(symbol.clone())
+            });
+        let created = q.ensure_present(&mut txn.next_seq);
+        q.assign_field(Q::AskPrice1, |v| &mut v.ask_price1, Some(book.0), created);
+        q.assign_field(Q::BidPrice1, |v| &mut v.bid_price1, Some(book.1), created);
+        if let Some((dt, last, oi)) = first {
+            q.assign_field(Q::Datetime, |v| &mut v.datetime_ns, Some(dt), created);
+            q.assign_field(Q::LastPrice, |v| &mut v.last_price, Some(last), created);
+            q.assign_field(Q::AskVolume1, |v| &mut v.ask_volume1, Some(1), created);
+            q.assign_field(Q::BidVolume1, |v| &mut v.bid_volume1, Some(1), created);
+            q.assign_field(Q::Highest, |v| &mut v.highest, None, created);
+            q.assign_field(Q::Lowest, |v| &mut v.lowest, None, created);
+            q.assign_field(Q::Average, |v| &mut v.average, None, created);
+            q.assign_field(Q::Amount, |v| &mut v.amount, None, created);
+            q.assign_field(Q::Volume, |v| &mut v.volume, Some(0), created);
+            q.assign_field(
+                Q::OpenInterest,
+                |v| &mut v.open_interest,
+                Some(oi as f64),
+                created,
+            );
+        }
     }
 
     fn tick_break(&self, txn: &mut Layer, partition: usize, reason: &str) {

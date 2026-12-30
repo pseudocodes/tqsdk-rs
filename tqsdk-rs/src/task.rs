@@ -707,7 +707,8 @@ impl TqCore {
     pub fn tasks_round(&mut self, any: bool, updated: bool, quotes: &[Symbol], clock: TaskClock) {
         let backtest = self.backtest.is_some();
         let book = &mut self.tasks;
-        for (id, notify) in book.subscribers.clone() {
+        for i in 0..book.subscribers.len() {
+            let (id, notify) = book.subscribers[i];
             let Some(task) = book.tasks.get_mut(&id) else {
                 continue;
             };

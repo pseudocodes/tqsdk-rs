@@ -1312,36 +1312,40 @@ impl HistoryResponder {
     }
 
     fn query(&self, req: &Value) -> Value {
-        let text = req["query"].as_str().unwrap_or_default();
-        let listed: Vec<String> = match req["variables"]["instrument_id"].as_array() {
-            Some(ids) => ids
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect(),
-            None => text
-                .split_once("instrument_id: [")
-                .and_then(|(_, rest)| rest.split_once(']'))
-                .map(|(list, _)| {
-                    list.split(',')
-                        .map(|s| s.trim().trim_matches('"').to_owned())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default(),
-        };
-        let items: Vec<Value> = listed
-            .iter()
-            .filter_map(|s| self.symbols.get(s).cloned())
-            .collect();
-        let mut node = match listed.iter().find(|s| !self.symbols.contains_key(*s)) {
-            Some(missing) => serde_json::json!({"query": text, "error": format!(
-                "failed to execute graphql operation, errors: [variable instrument_id: [{missing}] contains non-existent instrument: {missing}]")}),
-            None => serde_json::json!({"query": text, "result": {"multi_symbol_info": items}}),
-        };
-        if req.get("variables").is_some() {
-            node["variables"] = req["variables"].clone();
-        }
-        let id = req["query_id"].as_str().unwrap_or_default();
-        serde_json::json!({"symbols": {id: node}})
+        symbol_query(&self.symbols, req)
     }
+}
+
+pub(crate) fn symbol_query(symbols: &serde_json::Map<String, Value>, req: &Value) -> Value {
+    let text = req["query"].as_str().unwrap_or_default();
+    let listed: Vec<String> = match req["variables"]["instrument_id"].as_array() {
+        Some(ids) => ids
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        None => text
+            .split_once("instrument_id: [")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(list, _)| {
+                list.split(',')
+                    .map(|s| s.trim().trim_matches('"').to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    let items: Vec<Value> = listed
+        .iter()
+        .filter_map(|s| symbols.get(s).cloned())
+        .collect();
+    let mut node = match listed.iter().find(|s| !symbols.contains_key(*s)) {
+        Some(missing) => serde_json::json!({"query": text, "error": format!(
+                "failed to execute graphql operation, errors: [variable instrument_id: [{missing}] contains non-existent instrument: {missing}]")}),
+        None => serde_json::json!({"query": text, "result": {"multi_symbol_info": items}}),
+    };
+    if req.get("variables").is_some() {
+        node["variables"] = req["variables"].clone();
+    }
+    let id = req["query_id"].as_str().unwrap_or_default();
+    serde_json::json!({"symbols": {id: node}})
 }

@@ -12,6 +12,10 @@ use crate::model::{
 #[derive(Clone, PartialEq, Eq)]
 pub struct WirePacket(Vec<u8>);
 
+pub(crate) fn peek_packet() -> WirePacket {
+    WirePacket::from_json(br#"{"aid":"peek_message"}"#.as_slice())
+}
+
 impl WirePacket {
     pub fn from_json(bytes: impl Into<Vec<u8>>) -> Self {
         Self(bytes.into())

@@ -922,11 +922,32 @@ pub(crate) trait Schema: LiveModel + Clone + Send + Sync + 'static {
 }
 
 macro_rules! live_model {
+    (@projection [] $field:ident { $($fields:tt)* }) => {};
+    (@projection [$sim:ident] $field:ident { $($variant:ident $dec:ident $name:ident;)* }) => {
+        pub(crate) fn project_sim(&mut self, src: &crate::sim::$sim, created: bool,
+                                  written: &mut FieldMask, changed: &mut FieldMask) {
+            let mut assigned = FieldMask::EMPTY;
+            let mut delta = FieldMask::EMPTY;
+            $(
+                let value = live_model!(@value $dec src.$name);
+                if !Same::same(&self.$name, &value) {
+                    delta.insert($field::$variant as u16);
+                }
+                self.$name = value;
+                assigned.insert($field::$variant as u16);
+            )*
+            written.union(assigned);
+            changed.union(if created { assigned } else { delta });
+        }
+    };
+    (@value price $n:expr) => { (!$n.is_nan()).then_some($n) };
+    (@value int $n:expr) => { Some($n) };
     (
         $(#[$meta:meta])*
         pub struct $name:ident : $field:ident {
             identity { $( $(#[$idoc:meta])* pub $id:ident : $idty:ty, )* }
             $(wire_state $state:ident : $state_ty:ty;)?
+            $(simulation $sim:ident;)?
             values { $( $(#[$fdoc:meta])* $variant:ident = $wire:literal, $dec:ident => pub $fname:ident : $fty:ty, )* }
             derived { $( $(#[$ddoc:meta])* $dvariant:ident = $dname:literal => $dmethod:ident, )* }
         }
@@ -993,6 +1014,7 @@ macro_rules! live_model {
         }
 
         impl $name {
+            live_model!(@projection [$($sim)?] $field { $($variant $dec $fname;)* });
             pub(crate) fn placeholder($( $id: $idty ),*) -> Self {
                 Self { $( $id, )* $( $fname: Placeholder::placeholder(), )* $($state: Default::default(),)? }
             }
@@ -1140,6 +1162,7 @@ live_model! {
             pub account: AccountKey,
             pub currency: String,
         }
+        simulation SimAccount;
         values {
             PreBalance = "pre_balance", price => pub pre_balance: Option<f64>,
             StaticBalance = "static_balance", price => pub static_balance: Option<f64>,
@@ -1171,6 +1194,7 @@ live_model! {
             pub account: AccountKey,
             pub symbol: Symbol,
         }
+        simulation SimPosition;
         values {
             PosLongHis = "pos_long_his", int => pub pos_long_his: Option<i64>,
             PosLongToday = "pos_long_today", int => pub pos_long_today: Option<i64>,
@@ -1282,15 +1306,19 @@ impl OrderRepr {
             if field.is_derived() {
                 continue;
             }
-            let bit = 1 << field as u16;
-            if *value == Node::Null {
-                self.deleted |= bit;
-            } else {
-                self.deleted &= !bit;
-            }
-            if field == OrderField::OffsetLeg2 {
-                self.zero = matches!(value, Node::Int(0));
-            }
+            self.record(field, *value == Node::Null, matches!(value, Node::Int(0)));
+        }
+    }
+
+    pub(crate) fn record(&mut self, field: OrderField, deleted: bool, zero: bool) {
+        let bit = 1 << field as u16;
+        if deleted {
+            self.deleted |= bit;
+        } else {
+            self.deleted &= !bit;
+        }
+        if field == OrderField::OffsetLeg2 {
+            self.zero = zero;
         }
     }
 }
@@ -1624,6 +1652,12 @@ pub struct PublishedNotify {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CommandId(pub(crate) u64);
+
+impl CommandId {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

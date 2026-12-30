@@ -20,8 +20,8 @@ use crate::model::{
 use crate::model::{ClientAction, CommandId, EffectKind, OutboundNotice, OutboundStage};
 use crate::protocol::{self, Limits, Node, WirePacket, civil_from_days, cst_day, protocol};
 use crate::sim::{
-    SimCommand, SimControl, SimDriver, SimFact, SimLedger, SimOrderEvent, SimOutput, SimQuote,
-    SimValue, sim_stat,
+    SimCommand, SimControl, SimCosts, SimDriver, SimLedger, SimOrderEvent, SimOutput, SimQuote,
+    sim_stat,
 };
 use crate::store::{
     CellImage, LiveCell, LiveRef, MultiChange, MultiKlines, SeriesChange, SeriesKey, SeriesRef,
@@ -517,6 +517,22 @@ impl<T: Schema> Staged<T> {
         self.value = next;
     }
 
+    pub(crate) fn assign_field<V: crate::model::Same>(
+        &mut self,
+        field: T::Field,
+        get: impl FnOnce(&mut T) -> &mut V,
+        value: V,
+        created: bool,
+    ) {
+        let code = T::field_code(field);
+        let slot = get(&mut self.value);
+        self.written.insert(code);
+        if created || !slot.same(&value) {
+            self.changed.insert(code);
+        }
+        *slot = value;
+    }
+
     fn mark_differences(&mut self, next: &T) {
         for field in T::FIELDS {
             if !next.same_field(&self.value, *field) {
@@ -590,7 +606,7 @@ impl<K: Ord + Clone + std::hash::Hash, T: Schema> Overlay<K, T> {
     }
 
     fn merge(&mut self, txn: Overlay<K, T>) {
-        self.entries.extend(txn.entries);
+        merge_entries(&mut self.entries, txn.entries);
     }
 
     fn install(
@@ -609,16 +625,12 @@ impl<K: Ord + Clone + std::hash::Hash, T: Schema> Overlay<K, T> {
                     extras: staged.extra_written.clone().into(),
                 });
             }
-            table.entries.entry(key).or_insert_with(|| Published {
+            let entry = table.entries.entry(key).or_insert_with(|| Published {
                 cell: staged.cell.clone(),
                 incarnation: 0,
                 seq: 0,
             });
-            let entry = table
-                .entries
-                .values_mut()
-                .find(|p| Arc::ptr_eq(&p.cell, &staged.cell));
-            let entry = entry.expect("刚插入");
+            debug_assert!(Arc::ptr_eq(&entry.cell, &staged.cell));
             entry.incarnation = staged.incarnation;
             entry.seq = staged.seq;
             if !staged.lifecycle && staged.changed.is_empty() && staged.extra_changed.is_empty() {
@@ -689,9 +701,25 @@ pub(crate) struct Tables {
     pub(crate) symbol_risks: Table<SymbolRiskKeyOf, SymbolRiskState>,
     pub(crate) trading_statuses: Table<Symbol, TradingStatus>,
     pub(crate) alive_orders: HashMap<PositionKeyOf, Vec<(u64, OrderId)>>,
+    pub(crate) trades_of_order: HashMap<OrderKeyOf, Vec<TradeKeyOf>>,
 }
 
 impl Tables {
+    fn index_trade(&mut self, key: &TradeKeyOf, staged: &Staged<Trade>) {
+        if let Some(p) = self.trades.entries.get(key) {
+            let old = (key.0.clone(), p.cell.load().value.order_id.clone());
+            if let Some(list) = self.trades_of_order.get_mut(&old) {
+                list.retain(|k| k != key);
+            }
+        }
+        if staged.present {
+            self.trades_of_order
+                .entry((key.0.clone(), staged.value.order_id.clone()))
+                .or_default()
+                .push(key.clone());
+        }
+    }
+
     fn index_order(&mut self, key: &OrderKeyOf, staged: &Staged<Order>) {
         if let Some(p) = self.orders.entries.get(key) {
             let old = (key.0.clone(), p.cell.load().value.symbol.clone());
@@ -722,12 +750,52 @@ pub(crate) struct Counters {
 }
 
 #[derive(Default)]
+pub(crate) struct FillIndex {
+    groups: Option<HashMap<OrderKeyOf, BTreeSet<TradeKeyOf>>>,
+}
+
+impl FillIndex {
+    pub(crate) fn build_if_large(&mut self, trades: &Overlay<TradeKeyOf, Trade>) {
+        if self.groups.is_none() && trades.entries.len() > 8 {
+            self.groups = Some(HashMap::new());
+            for (key, staged) in &trades.entries {
+                if staged.present {
+                    self.insert(key, &staged.value.order_id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: &TradeKeyOf, order: &OrderId) {
+        if let Some(groups) = &mut self.groups {
+            groups
+                .entry((key.0.clone(), order.clone()))
+                .or_default()
+                .insert(key.clone());
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &TradeKeyOf, order: &OrderId) {
+        if let Some(groups) = &mut self.groups {
+            let owner = (key.0.clone(), order.clone());
+            if let Some(keys) = groups.get_mut(&owner) {
+                keys.remove(key);
+                if keys.is_empty() {
+                    groups.remove(&owner);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Layer {
     pub(crate) quotes: Overlay<Symbol, Quote>,
     pub(crate) accounts: Overlay<AccountKeyOf, Account>,
     pub(crate) positions: Overlay<PositionKeyOf, Position>,
     pub(crate) orders: Overlay<OrderKeyOf, Order>,
     pub(crate) trades: Overlay<TradeKeyOf, Trade>,
+    pub(crate) fill_index: FillIndex,
     pub(crate) exchange_risks: Overlay<ExchangeRiskKeyOf, ExchangeRiskRule>,
     pub(crate) symbol_risks: Overlay<SymbolRiskKeyOf, SymbolRiskState>,
     pub(crate) trading_statuses: Overlay<Symbol, TradingStatus>,
@@ -763,21 +831,73 @@ impl TickLog {
     }
 }
 
+fn merge_entries<K: Ord, V>(candidate: &mut BTreeMap<K, V>, txn: BTreeMap<K, V>) {
+    if candidate.is_empty() {
+        *candidate = txn;
+    } else {
+        candidate.extend(txn);
+    }
+}
+
 impl Layer {
+    pub(crate) fn fill_keys<'a>(
+        &'a self,
+        order: &'a OrderKeyOf,
+    ) -> impl Iterator<Item = &'a TradeKeyOf> {
+        let indexed = self.fill_index.groups.as_ref();
+        let small = indexed.is_none().then_some(&self.trades.entries);
+        indexed
+            .and_then(|g| g.get(order))
+            .into_iter()
+            .flatten()
+            .chain(
+                small
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |(key, staged)| {
+                        (staged.present && key.0 == order.0 && staged.value.order_id == order.1)
+                            .then_some(key)
+                    }),
+            )
+    }
+
+    fn merge_trades(&mut self, trades: Overlay<TradeKeyOf, Trade>, index: FillIndex) {
+        if trades.entries.is_empty() {
+            return;
+        }
+        if self.trades.entries.is_empty() {
+            self.trades = trades;
+            self.fill_index = index;
+            return;
+        }
+        if self.fill_index.groups.is_some() {
+            for (key, new) in &trades.entries {
+                if let Some(old) = self.trades.entries.get(key).filter(|old| old.present) {
+                    self.fill_index.remove(key, &old.value.order_id);
+                }
+                if new.present {
+                    self.fill_index.insert(key, &new.value.order_id);
+                }
+            }
+        }
+        self.trades.merge(trades);
+        self.fill_index.build_if_large(&self.trades);
+    }
+
     fn merge(&mut self, txn: Layer) {
         self.quotes.merge(txn.quotes);
         self.accounts.merge(txn.accounts);
         self.positions.merge(txn.positions);
         self.orders.merge(txn.orders);
-        self.trades.merge(txn.trades);
+        self.merge_trades(txn.trades, txn.fill_index);
         self.exchange_risks.merge(txn.exchange_risks);
         self.symbol_risks.merge(txn.symbol_risks);
         self.trading_statuses.merge(txn.trading_statuses);
-        self.series.extend(txn.series);
-        self.charts.extend(txn.charts);
-        self.users.extend(txn.users);
-        self.days.extend(txn.days);
-        self.more_data.extend(txn.more_data);
+        merge_entries(&mut self.series, txn.series);
+        merge_entries(&mut self.charts, txn.charts);
+        merge_entries(&mut self.users, txn.users);
+        merge_entries(&mut self.days, txn.days);
+        merge_entries(&mut self.more_data, txn.more_data);
         self.notify_out.extend(txn.notify_out);
         debug_assert!(
             txn.notifies.is_empty(),
@@ -1799,21 +1919,21 @@ impl TqCore {
 
     pub fn request_updates(&mut self) {
         self.market.request_peek();
-        let peek = crate::protocol::json_packet(&serde_json::json!({"aid": "peek_message"}));
-        let keys: Vec<AccountKey> = self.trade.sources.keys().cloned().collect();
-        for key in keys {
+        for (key, s) in &mut self.trade.sources {
+            if s.account.kind() == crate::model::AccountKind::LocalSim || s.peek_pending {
+                continue;
+            }
             let source = ConnectionSource::Trade(key.clone());
-            let open = match self.links.get(&source) {
-                None => true,
-                Some(link) => link.open.is_some(),
-            };
-            let s = self.trade.source_mut(&key);
-            if s.account.kind() == crate::model::AccountKind::LocalSim || s.peek_pending || !open {
+            if self
+                .links
+                .get(&source)
+                .is_some_and(|link| link.open.is_none())
+            {
                 continue;
             }
             s.peek_pending = true;
             self.outbox
-                .push(&source, EffectKind::Peek, peek.clone(), None);
+                .push(&source, EffectKind::Peek, protocol::peek_packet(), None);
         }
     }
 
@@ -1855,16 +1975,14 @@ impl TqCore {
             if packet.as_bytes().contains(&b'-') {
                 crate::combination::inbound(&mut node)?;
             }
-            let value = serde_json::Value::from(node);
+            let synced = matches!(node.get("data"), Some(Node::Arr(data))
+                if data.iter().any(|e| e.get("mdhis_more_data") == Some(&Node::Bool(false))));
             let driver = self.backtest.as_mut().expect("已确认回测");
-            let result = driver.on_md_packet(&value);
+            let result = driver.on_md_packet(node);
             match &result {
                 Ok(()) => self.diagnostics.packets_admitted += 1,
                 Err(_) => self.diagnostics.packets_rejected += 1,
             }
-            let synced = value["data"]
-                .as_array()
-                .is_some_and(|d| d.iter().any(|e| e["mdhis_more_data"] == false));
             if synced && self.links.get(source).is_some_and(|l| l.ever_ready) {
                 self.market_synchronized(true);
             }
@@ -1939,59 +2057,7 @@ impl TqCore {
             };
             self.admit_trade_recovery(key, data, bytes.len())?;
         } else {
-            if self.staged_envelopes + 1 > self.options.max_staged_envelopes
-                || self.staged_bytes + bytes.len() > self.options.max_staged_bytes
-            {
-                return Err(Error::ResourceExhausted(format!(
-                    "候选已有 {} 条消息、{} 字节，超过预算",
-                    self.staged_envelopes, self.staged_bytes
-                )));
-            }
-            let simulated = *source == ConnectionSource::Market && !self.sims.is_empty();
-            let mut sims = std::mem::take(&mut self.sims);
-            let (result, outcome) = {
-                let mut run = simulated.then(|| SimRun::start(&mut sims, self.sim_clock()));
-                let result = self
-                    .interpret(source, data, &self.candidate, &self.tables, run.as_mut())
-                    .and_then(|(txn, clear_only)| {
-                        let ticks = txn.ticks.bytes();
-                        if self.staged_bytes + bytes.len() + ticks > self.options.max_staged_bytes {
-                            return Err(Error::ResourceExhausted(format!(
-                                "候选已有 {} 字节，放不下这条报文的逐 Tick 增量 {ticks} 字节",
-                                self.staged_bytes
-                            )));
-                        }
-                        Ok((txn, clear_only))
-                    });
-                (result, run.map(SimRun::finish))
-            };
-            self.finish_sims(sims, outcome, result.is_ok());
-            let (mut txn, clear_only) = result?;
-            let tick_bytes = txn.ticks.bytes();
-            self.count(&txn);
-            self.apply_notifies(&mut txn);
-            if let ConnectionSource::Trade(key) = source
-                && txn.more_data.get(key) == Some(&true)
-                && self.trade.source(key)?.ready
-            {
-                self.diagnostics.trade_more_data_after_ready += 1;
-            }
-            let mut meta = std::mem::take(&mut txn.meta);
-            let edits = std::mem::take(&mut meta.query_edits);
-            let history = std::mem::take(&mut txn.history);
-            let previews = std::mem::take(&mut txn.previews);
-            self.candidate.merge(txn);
-            self.apply_previews(previews);
-            self.market.apply_meta(meta);
-            self.requests.apply_replies(edits, &self.options);
-            self.apply_history(history);
-            if !clear_only {
-                self.staged_envelopes += 1;
-            }
-            if !clear_only || tick_bytes > 0 {
-                self.staged_bytes += bytes.len() * usize::from(!clear_only) + tick_bytes;
-                self.diagnostics.staged_bytes = self.staged_bytes;
-            }
+            self.admit_business(source, bytes.len(), BusinessInput::Packet(data))?;
         }
         match source {
             ConnectionSource::Market => self.market.peek_answered(),
@@ -1999,6 +2065,154 @@ impl TqCore {
             ConnectionSource::TradingStatus => {}
         }
         Ok(())
+    }
+
+    fn admit_business(
+        &mut self,
+        source: &ConnectionSource,
+        len: usize,
+        input: BusinessInput<'_>,
+    ) -> Result<()> {
+        if self.staged_envelopes + 1 > self.options.max_staged_envelopes
+            || self.staged_bytes + len > self.options.max_staged_bytes
+        {
+            return Err(Error::ResourceExhausted(format!(
+                "候选已有 {} 条消息、{} 字节，超过预算",
+                self.staged_envelopes, self.staged_bytes
+            )));
+        }
+        let simulated = *source == ConnectionSource::Market && !self.sims.is_empty();
+        let mut sims = std::mem::take(&mut self.sims);
+        let (result, outcome) = {
+            let mut run = simulated.then(|| SimRun::start(&mut sims, self.sim_clock()));
+            let result = match input {
+                BusinessInput::Packet(data) => {
+                    self.interpret(source, data, &self.candidate, &self.tables, run.as_mut())
+                }
+                BusinessInput::Minute(m) => self
+                    .interpret_minute(m, run.as_mut())
+                    .map(|txn| (txn, false)),
+            }
+            .and_then(|(txn, clear_only)| {
+                let ticks = txn.ticks.bytes();
+                if self.staged_bytes + len + ticks > self.options.max_staged_bytes {
+                    return Err(Error::ResourceExhausted(format!(
+                        "候选已有 {} 字节，放不下这条报文的逐 Tick 增量 {ticks} 字节",
+                        self.staged_bytes
+                    )));
+                }
+                Ok((txn, clear_only))
+            });
+            (result, run.map(SimRun::finish))
+        };
+        self.finish_sims(sims, outcome, result.is_ok());
+        let (mut txn, clear_only) = result?;
+        let tick_bytes = txn.ticks.bytes();
+        self.count(&txn);
+        self.apply_notifies(&mut txn);
+        if let ConnectionSource::Trade(key) = source
+            && txn.more_data.get(key) == Some(&true)
+            && self.trade.source(key)?.ready
+        {
+            self.diagnostics.trade_more_data_after_ready += 1;
+        }
+        let mut meta = std::mem::take(&mut txn.meta);
+        let edits = std::mem::take(&mut meta.query_edits);
+        let history = std::mem::take(&mut txn.history);
+        let previews = std::mem::take(&mut txn.previews);
+        self.candidate.merge(txn);
+        self.apply_previews(previews);
+        self.market.apply_meta(meta);
+        self.requests.apply_replies(edits, &self.options);
+        self.apply_history(history);
+        if !clear_only {
+            self.staged_envelopes += 1;
+        }
+        if !clear_only || tick_bytes > 0 {
+            self.staged_bytes += len * usize::from(!clear_only) + tick_bytes;
+            self.diagnostics.staged_bytes = self.staged_bytes;
+        }
+        Ok(())
+    }
+
+    fn admit_minute(&mut self, minute: &crate::backtest::minute::MinuteBatch) -> Result<()> {
+        let size = minute.byte_len();
+        if self.recovery.is_some()
+            || self.market_dead
+            || self.options.max_string_bytes < 64
+            || self.options.max_json_depth < 12
+            || size > self.options.max_packet_bytes
+        {
+            let bytes = serde_json::to_vec(&minute.packet()).expect("驱动合成的报文是 JSON");
+            return self.admit(&ConnectionSource::Market, &bytes);
+        }
+        self.admit_business(
+            &ConnectionSource::Market,
+            size,
+            BusinessInput::Minute(minute),
+        )?;
+        self.market.peek_answered();
+        Ok(())
+    }
+
+    fn interpret_minute(
+        &self,
+        batch: &crate::backtest::minute::MinuteBatch,
+        mut sims: Option<&mut SimRun<'_>>,
+    ) -> Result<Layer> {
+        let base = &self.candidate;
+        let tables = &self.tables;
+        let mut txn = Layer {
+            next_seq: base.next_seq,
+            fresh: base.fresh,
+            ..Layer::default()
+        };
+        let rows = batch.rows();
+        let symbol = Symbol::new(rows[0].symbol.as_str())?;
+        for m in rows {
+            self.market
+                .admit_minute_row(&mut txn, base, &symbol, m, &self.requests.mirror)?;
+            if let Some(run) = sims.as_deref_mut() {
+                self.sim_step(&mut txn, base, tables, &[], false, run)?;
+            }
+        }
+        let mut scope = ElementScope::default();
+        scope.quotes.insert(symbol.clone());
+        for m in rows {
+            let mut changes = [(symbol.clone(), Some(m.time))];
+            let mut previous_fully_applied = false;
+            for (i, book) in m.books().enumerate() {
+                let first = (i == 0).then_some((m.time, m.row.close.value(), m.row.close_oi));
+                self.market
+                    .minute_quote(&mut txn, base, tables, &symbol, book, first);
+                self.market
+                    .finish_element(&mut txn, base, tables, &scope, self.now_ns());
+                if let Some(run) = sims.as_deref_mut() {
+                    if previous_fully_applied
+                        && let Some(driver) = run.sims.values_mut().next()
+                        && driver.update_book_only(&symbol, m.time, m.row.close.value(), book)
+                    {
+                        continue;
+                    }
+                    previous_fully_applied = run.sims.len() == 1
+                        && run.sims.values().next().is_some_and(|driver| {
+                            !driver.state.closed
+                                && matches!(driver.state.entries.as_slice(),
+                            [entry] if entry.ready && entry.symbol == symbol)
+                        });
+                    self.sim_step(&mut txn, base, tables, &changes, false, run)?;
+                    changes[0].1 = None;
+                }
+            }
+        }
+        if let Some(run) = sims {
+            for driver in run.sims.values_mut() {
+                driver.set_current(rows[0].time);
+            }
+            self.sim_step(&mut txn, base, tables, &[], false, run)?;
+            self.sim_ready_entries(&mut txn, base, tables, run)?;
+        }
+        Ok(txn)
     }
 
     fn apply_notifies(&mut self, txn: &mut Layer) {
@@ -2537,25 +2751,24 @@ impl TqCore {
         let Some(generation) = open(&self.links, &ConnectionSource::Market) else {
             return Ok(out);
         };
-        let mut packets = self.market.take_packets();
-        let peek = packets
-            .last()
-            .is_some_and(|p| p.as_bytes() == br#"{"aid":"peek_message"}"#)
-            .then(|| packets.pop())
-            .flatten();
+        let (mut packets, peek) = self.market.take_packets_and_peek();
         packets.extend(self.requests.take_packets());
-        packets.extend(peek);
         if let Some(driver) = &mut self.backtest {
             for packet in packets {
                 let value: serde_json::Value =
                     serde_json::from_slice(packet.as_bytes()).expect("核心的出站消息是 JSON");
                 driver.on_api_packet(value);
             }
+            if peek {
+                driver.on_peek();
+            }
             packets = driver
                 .take_md_packets()
                 .iter()
                 .map(crate::protocol::json_packet)
                 .collect();
+        } else if peek {
+            packets.push(protocol::peek_packet());
         }
         out.extend(packets.into_iter().map(|packet| Outbound {
             source: ConnectionSource::Market,
@@ -2668,6 +2881,7 @@ impl TqCore {
                 bytes = self.staged_bytes,
                 "安装候选"
             );
+            let moves = self.sets.before_install(&self.candidate, &self.tables);
             let candidate = &mut self.candidate;
             let tables = &mut self.tables;
             candidate.quotes.install(
@@ -2705,6 +2919,10 @@ impl TqCore {
                 &mut changes,
                 &mut written,
             );
+            for (key, staged) in &candidate.trades.entries {
+                tables.index_trade(key, staged);
+            }
+            candidate.fill_index = FillIndex::default();
             candidate.trades.install(
                 &mut tables.trades,
                 update,
@@ -2759,7 +2977,7 @@ impl TqCore {
             self.staged_bytes = 0;
             self.diagnostics.staged_bytes = 0;
             self.trade_ready_installed();
-            self.refresh_sets(crate::trade::SetKinds::of(&changes));
+            self.sets.after_install(moves, &self.tables);
         }
         let clock = self.pulse_clock();
         if state == WaitState::Updated
@@ -2795,7 +3013,7 @@ impl TqCore {
         )
     }
 
-    fn driver(&self) -> Result<&crate::backtest::BacktestDriver> {
+    pub(crate) fn driver(&self) -> Result<&crate::backtest::BacktestDriver> {
         self.backtest
             .as_ref()
             .ok_or_else(|| Error::InvalidRequest("会话不处于回测模式".into()))
@@ -2814,40 +3032,79 @@ impl TqCore {
     }
 
     pub fn backtest_advance(&mut self) -> Result<crate::backtest::BacktestStep> {
-        use crate::backtest::{BacktestPhase, BacktestStep, Prepared};
+        let prepared = self.prepare_backtest(false)?;
+        self.admit_backtest(prepared)
+    }
+
+    pub(crate) fn prepare_backtest(&mut self, prefetch: bool) -> Result<crate::backtest::Prepared> {
+        use crate::backtest::{BacktestPhase, Prepared};
         self.ensure_open()?;
         match self.driver()?.phase {
-            BacktestPhase::Finished => return Ok(BacktestStep::Finished),
+            BacktestPhase::Finished => return Ok(Prepared::Finished),
             BacktestPhase::Failed => return invalid("回测已经失败"),
             BacktestPhase::Finalizing => {
                 self.backtest.as_mut().expect("上面已确认").phase = BacktestPhase::Finished;
-                return Ok(BacktestStep::Finished);
+                return Ok(Prepared::Finished);
             }
             BacktestPhase::Preparing | BacktestPhase::Running => {}
         }
         if !self.backtest_tables_ready()? {
-            return Ok(BacktestStep::NeedData);
+            return Ok(Prepared::NeedData);
         }
         self.backtest_dividends()?;
         let host_pending = self.staged_envelopes > 0;
         let driver = self.backtest.as_mut().expect("上面已确认");
-        let prepared = match driver.prepare(host_pending) {
-            Ok(p) => p,
-            Err(e) => return Err(self.backtest_failed(e)),
+        driver
+            .prepare(host_pending, prefetch)
+            .map_err(|e| self.backtest_failed(e))
+    }
+
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub(crate) fn take_history_prefetch(&mut self) -> Vec<Outbound> {
+        let Some(driver) = self.backtest.as_mut().filter(|d| d.can_prefetch()) else {
+            return Vec::new();
         };
-        let (packet, report, finishing) = match prepared {
+        let Some(generation) = self
+            .links
+            .get(&ConnectionSource::Market)
+            .and_then(|l| l.open)
+        else {
+            return Vec::new();
+        };
+        driver
+            .take_md_packets()
+            .iter()
+            .map(|p| Outbound {
+                source: ConnectionSource::Market,
+                generation,
+                packet: crate::combination::outbound(crate::protocol::json_packet(p)),
+            })
+            .collect()
+    }
+
+    pub(crate) fn admit_backtest(
+        &mut self,
+        prepared: crate::backtest::Prepared,
+    ) -> Result<crate::backtest::BacktestStep> {
+        use crate::backtest::{BacktestPhase, BacktestStep, Prepared};
+        let (result, finishing) = match prepared {
+            Prepared::Finished => return Ok(BacktestStep::Finished),
+            Prepared::Prefetch => unreachable!("预取后须继续准备同一批"),
             Prepared::NeedData => return Ok(BacktestStep::NeedData),
             Prepared::Idle => return Ok(BacktestStep::Idle),
+            Prepared::Minute(m) => (self.admit_minute(&m), false),
             Prepared::Batch {
                 packet,
                 report,
                 finishing,
-            } => (packet, report, finishing),
+            } => {
+                self.backtest_report = report;
+                let bytes = serde_json::to_vec(&packet).expect("驱动合成的报文是 JSON");
+                let result = self.admit(&ConnectionSource::Market, &bytes);
+                self.backtest_report = false;
+                (result, finishing)
+            }
         };
-        self.backtest_report = report;
-        let bytes = serde_json::to_vec(&packet).expect("驱动合成的报文是 JSON");
-        let result = self.admit(&ConnectionSource::Market, &bytes);
-        self.backtest_report = false;
         if let Err(e) = result {
             return Err(self.backtest_failed(e));
         }
@@ -3417,6 +3674,11 @@ impl TqCore {
     }
 }
 
+enum BusinessInput<'a> {
+    Packet(&'a [Node<'a>]),
+    Minute(&'a crate::backtest::minute::MinuteBatch),
+}
+
 pub(crate) struct SimRun<'a> {
     sims: &'a mut BTreeMap<AccountKey, SimDriver>,
     monotonic_ns: Option<i64>,
@@ -3470,61 +3732,16 @@ fn element_quotes(element: &Node<'_>) -> Vec<(Symbol, Option<i64>)> {
         .collect()
 }
 
-fn fact_element(user: &str, fact: &SimFact) -> Node<'static> {
-    fn keep<T: Schema>(name: &str, identity: &[&str]) -> bool {
-        identity.contains(&name) || T::field_by_name(name).is_some_and(|f| !T::is_derived(f))
-    }
-    let (branch, key, items, kept): (&str, String, _, fn(&str) -> bool) = match fact {
-        SimFact::Account(a) => ("accounts", "CNY".to_owned(), a.items(), |n| {
-            keep::<Account>(n, &[])
-        }),
-        SimFact::Position(p) => (
-            "positions",
-            format!("{}.{}", p.exchange_id, p.instrument_id),
-            p.items(),
-            |n| keep::<Position>(n, &["exchange_id", "instrument_id"]),
-        ),
-        SimFact::Order(o) => ("orders", o.order_id.to_string(), o.items(), |n| {
-            keep::<Order>(n, &["order_id", "exchange_id", "instrument_id"])
-        }),
-        SimFact::Trade(t) => ("trades", t.trade_id.clone(), t.items(), |n| {
-            keep::<Trade>(n, &["trade_id", "order_id", "exchange_id", "instrument_id"])
-        }),
-    };
-    let fields = items
-        .into_iter()
-        .filter(|(name, _)| kept(name))
-        .map(|(name, value)| {
-            let node = match value {
-                SimValue::F64(v) if v.is_nan() => Node::Null,
-                SimValue::F64(v) => Node::Float(v),
-                SimValue::Bool(v) => Node::Bool(v),
-                SimValue::I64(v) => Node::Int(v),
-                SimValue::Str(s) => Node::Str(s.into()),
-            };
-            (name.into(), node)
-        })
-        .collect();
-    let wrap = |key: String, node| Node::Obj(vec![(key.into(), node)]);
-    wrap(
-        "trade".into(),
-        wrap(
-            user.to_owned(),
-            wrap(branch.to_owned(), wrap(key, Node::Obj(fields))),
-        ),
-    )
-}
-
 fn apply_command(
-    driver: &mut SimDriver,
+    ledger: &mut SimLedger,
     symbol: &Symbol,
     command: &SimCommand,
     time: crate::sim::SimTime,
 ) -> SimOutput {
     match command {
-        SimCommand::Insert(input) => driver.ledger.insert_order(input, time),
-        SimCommand::Cancel(order_id) => driver.ledger.cancel_order(symbol, order_id),
-        SimCommand::Revalue => driver.ledger.update_quotes(symbol, &[], time),
+        SimCommand::Insert(input) => ledger.insert_order(input, time),
+        SimCommand::Cancel(order_id) => ledger.cancel_order(symbol, order_id),
+        SimCommand::Revalue => ledger.update_quotes(symbol, &[], time),
     }
 }
 
@@ -3586,21 +3803,23 @@ impl TqCore {
             .with(|q, present| present.then(|| q.clone()))
     }
 
-    fn sim_costs(
+    fn sim_costs(&self, txn: &Layer, symbol: &Symbol) -> SimCosts {
+        let (margin, commission) = self.market.costs(txn, symbol);
+        (margin.flatten(), commission.flatten())
+    }
+
+    fn index_costs(
         &self,
         txn: &Layer,
         base: &Layer,
         tables: &Tables,
         symbol: &Symbol,
-    ) -> (Option<f64>, Option<f64>) {
-        let (margin, commission) = self.market.costs(txn, symbol);
-        if margin.is_none()
-            && let Some(u) = self.index_underlying(txn, base, tables, symbol, &mut Vec::new())
-        {
-            let (m, c) = self.market.costs(txn, &u);
-            return (m.flatten(), c.flatten());
+    ) -> Option<SimCosts> {
+        if self.market.costs(txn, symbol).0.is_some() {
+            return None;
         }
-        (margin.flatten(), commission.flatten())
+        let u = self.index_underlying(txn, base, tables, symbol, &mut Vec::new())?;
+        Some(self.sim_costs(txn, &u))
     }
 
     fn index_underlying(
@@ -3633,9 +3852,10 @@ impl TqCore {
         base: &Layer,
         tables: &Tables,
         symbol: &Symbol,
+        fixed: Option<SimCosts>,
     ) -> Option<SimQuote> {
         let q = self.quote_value(txn, base, tables, symbol)?;
-        let (margin, commission) = self.sim_costs(txn, base, tables, symbol);
+        let (margin, commission) = fixed.unwrap_or_else(|| self.sim_costs(txn, symbol));
         let nan = |v: Option<f64>| v.unwrap_or(f64::NAN);
         let exchange = if q.exchange_id.is_empty() {
             symbol.exchange_id().to_owned()
@@ -3668,15 +3888,16 @@ impl TqCore {
         base: &Layer,
         tables: &Tables,
         symbol: &Symbol,
+        fixed: Option<SimCosts>,
     ) -> Vec<SimQuote> {
-        let Some(q) = self.sim_quote(txn, base, tables, symbol) else {
+        let Some(q) = self.sim_quote(txn, base, tables, symbol, fixed) else {
             return Vec::new();
         };
         let underlying = class_name(&q.ins_class)
             .ends_with("OPTION")
             .then(|| Symbol::new(q.underlying_symbol.as_str()).ok())
             .flatten()
-            .and_then(|u| self.sim_quote(txn, base, tables, &u));
+            .and_then(|u| self.sim_quote(txn, base, tables, &u, None));
         std::iter::once(q).chain(underlying).collect()
     }
 
@@ -3685,9 +3906,13 @@ impl TqCore {
         self.quote_value(&empty, &empty, &self.tables, symbol)
     }
 
-    pub(crate) fn sim_quote_published(&self, symbol: &Symbol) -> Option<SimQuote> {
+    pub(crate) fn sim_quote_published(
+        &self,
+        symbol: &Symbol,
+        fixed: Option<SimCosts>,
+    ) -> Option<SimQuote> {
         let empty = Layer::default();
-        self.sim_quote(&empty, &empty, &self.tables, symbol)
+        self.sim_quote(&empty, &empty, &self.tables, symbol, fixed)
     }
 
     fn entry_ready(
@@ -3737,10 +3962,10 @@ impl TqCore {
         output: SimOutput,
         events: &mut Vec<SimOrderEvent>,
     ) -> Result<()> {
-        let user = driver.ledger.account_id().to_owned();
-        let source = ConnectionSource::Trade(key.clone());
+        let user = driver.ledger.account_id();
         for fact in &output.facts {
-            self.admit_element(txn, base, tables, &source, &fact_element(&user, fact))?;
+            self.trade
+                .admit_sim_fact(txn, base, tables, key, user, fact)?;
         }
         driver.remember(&output);
         events.extend(output.order_events);
@@ -3784,19 +4009,51 @@ impl TqCore {
                     emit(txn, driver, output)?;
                 }
             }
-            let changed: Vec<&Symbol> = quotes.iter().map(|(s, _)| s).collect();
+            if quotes.is_empty() {
+                continue;
+            }
+            let changed = |symbol: &Symbol| quotes.iter().any(|(s, _)| s == symbol);
             for i in 0..driver.state.entries.len() {
                 let entry = &driver.state.entries[i];
                 if !entry.ready {
                     continue;
                 }
-                let symbol = entry.symbol.clone();
-                let sq = self.sim_quotes(txn, base, tables, &symbol);
-                if !sq.iter().any(|q| changed.contains(&&q.symbol)) {
+                let symbol = &entry.symbol;
+                let own = changed(symbol);
+                if !own
+                    && !txn
+                        .quotes
+                        .effective(symbol, &base.quotes, &tables.quotes)
+                        .is_some_and(|e| {
+                            e.with(|q, present| {
+                                present && class_name(&q.ins_class).ends_with("OPTION")
+                            })
+                        })
+                {
                     continue;
                 }
                 let time = driver.time(*monotonic_ns);
-                let output = driver.ledger.update_quotes(&symbol, &sq, time);
+                let reused = self.backtest.is_some()
+                    && own
+                    && txn.quotes.entries.get(symbol).is_some_and(|q| {
+                        q.present
+                            && driver.ledger.refresh_book(
+                                symbol,
+                                &q.value,
+                                entry
+                                    .index_costs
+                                    .unwrap_or_else(|| self.sim_costs(txn, symbol)),
+                            )
+                    });
+                let output = if reused {
+                    driver.ledger.update_quotes(symbol, &[], time)
+                } else {
+                    let sq = self.sim_quotes(txn, base, tables, symbol, entry.index_costs);
+                    if !sq.iter().any(|q| changed(&q.symbol)) {
+                        continue;
+                    }
+                    driver.ledger.update_quotes(symbol, &sq, time)
+                };
                 emit(txn, driver, output)?;
             }
         }
@@ -3828,13 +4085,15 @@ impl TqCore {
                 {
                     continue;
                 }
+                let costs = self.index_costs(txn, base, tables, &symbol);
                 driver.state.entries[i].ready = true;
+                driver.state.entries[i].index_costs = costs;
                 let time = driver.time(*monotonic_ns);
-                let sq = self.sim_quotes(txn, base, tables, &symbol);
+                let sq = self.sim_quotes(txn, base, tables, &symbol, costs);
                 driver.ledger.update_quotes(&symbol, &sq, time);
                 while let Some(command) = driver.state.entries[i].queue.pop_front() {
                     let time = driver.time(*monotonic_ns);
-                    let output = apply_command(driver, &symbol, &command, time);
+                    let output = apply_command(&mut driver.ledger, &symbol, &command, time);
                     self.emit(txn, base, tables, key, driver, output, events)
                         .inspect_err(|_| *failed = true)?;
                 }
@@ -3873,8 +4132,10 @@ impl TqCore {
                 {
                     continue;
                 }
+                let costs = self.index_costs(&empty, &self.candidate, &self.tables, &symbol);
                 driver.state.entries[i].ready = true;
-                let sq = self.sim_quotes(&empty, &self.candidate, &self.tables, &symbol);
+                driver.state.entries[i].index_costs = costs;
+                let sq = self.sim_quotes(&empty, &self.candidate, &self.tables, &symbol, costs);
                 driver
                     .ledger
                     .update_quotes(&symbol, &sq, driver.time(monotonic));
@@ -3887,8 +4148,7 @@ impl TqCore {
                 if !driver.state.entries[i].ready {
                     continue;
                 }
-                let symbol = driver.state.entries[i].symbol.clone();
-                while let Some(command) = driver.state.entries[i].queue.front().cloned() {
+                while let Some(command) = driver.state.entries[i].queue.front() {
                     if self.staged_envelopes + 1 > self.options.max_staged_envelopes {
                         self.diagnostics.sim_facts_rejected += 1;
                         return Err(Error::ResourceExhausted(format!(
@@ -3896,8 +4156,14 @@ impl TqCore {
                             self.staged_envelopes
                         )));
                     }
-                    driver.checkpoint();
-                    let output = apply_command(driver, &symbol, &command, driver.time(monotonic));
+                    let time = driver.time(monotonic);
+                    driver.ledger.checkpoint();
+                    let output = apply_command(
+                        &mut driver.ledger,
+                        &driver.state.entries[i].symbol,
+                        command,
+                        time,
+                    );
                     let count = output.facts.len();
                     let mut txn = Layer {
                         next_seq: self.candidate.next_seq,
@@ -3914,11 +4180,11 @@ impl TqCore {
                         &mut events,
                     );
                     if let Err(e) = result {
-                        driver.rollback();
+                        driver.ledger.rollback();
                         self.diagnostics.sim_facts_rejected += 1;
                         return Err(e);
                     }
-                    driver.commit();
+                    driver.ledger.commit();
                     driver.state.entries[i].queue.pop_front();
                     self.candidate.merge(txn);
                     self.staged_envelopes += 1;

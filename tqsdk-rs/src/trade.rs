@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::Arc;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-use arc_swap::ArcSwap;
+use std::sync::{Arc, RwLock};
 
 use crate::core::{
-    DataChange, DataPulse, Effective, ElementScope, Layer, OrderKeyOf, Staged, Table, Tables,
-    TqCore, TradeKeyOf, class_name, getter_cell,
+    DataChange, DataPulse, Effective, ElementScope, ExchangeRiskKeyOf, Layer, OrderKeyOf, Overlay,
+    PositionKeyOf, Staged, SymbolRiskKeyOf, Table, Tables, TqCore, TradeKeyOf, class_name,
+    getter_cell,
 };
 use crate::market::MetadataMode;
 use crate::model::{
@@ -24,7 +24,7 @@ use crate::protocol::{
 };
 use crate::query::{Entry, Outcome, Payload, RequestId, RequestKind};
 use crate::risk::{GuardId, OrderGuard, RiskContext, TradeAttempt, TradeStateView};
-use crate::sim::{SimCommand, SimOrderInput};
+use crate::sim::{SimCommand, SimFact, SimOrder, SimOrderInput, SimTrade};
 use crate::store::{CellImage, LiveRef, VersionRef};
 
 const ORDER_REQUIRED: &[OrderField] = &[
@@ -312,11 +312,11 @@ impl TradeBook {
                     })?,
                     "orders" => each(objects, branch, |order_id, obj| {
                         let k = (account.clone(), OrderId::from(order_id));
-                        admit_order(txn, base, tables, k, obj, scope)
+                        admit_order(txn, base, tables, k, Report::Wire(obj), scope)
                     })?,
                     "trades" => each(objects, branch, |trade_id, obj| {
                         let k = (account.clone(), TradeId::from(trade_id));
-                        admit_trade(txn, base, tables, k, obj, scope)
+                        admit_trade(txn, base, tables, k, Report::Wire(obj), scope)
                     })?,
                     "risk_management_rule" => each(objects, branch, |exchange, obj| {
                         admit_exchange_risk(txn, base, tables, account, exchange, obj)
@@ -363,6 +363,66 @@ impl TradeBook {
         }
     }
 
+    pub(crate) fn admit_sim_fact(
+        &self,
+        txn: &mut Layer,
+        base: &Layer,
+        tables: &Tables,
+        account: &AccountKey,
+        user: &str,
+        fact: &SimFact,
+    ) -> Result<()> {
+        self.check_user(txn, base, account, user)?;
+        let mut scope = ElementScope::default();
+        match fact {
+            SimFact::Account(a) => {
+                let key = (account.clone(), "CNY".to_owned());
+                let staged = txn
+                    .accounts
+                    .touch(&key, &base.accounts, &tables.accounts, || {
+                        Account::placeholder(account.clone(), key.1.clone())
+                    });
+                let created = staged.ensure_present(&mut txn.next_seq);
+                staged
+                    .value
+                    .project_sim(a, created, &mut staged.written, &mut staged.changed);
+                return Ok(());
+            }
+            SimFact::Position(p) => {
+                let symbol = position_symbol(&format!("{}.{}", p.exchange_id, p.instrument_id))?;
+                if symbol.exchange_id() != p.exchange_id {
+                    return protocol(format!("持仓 {symbol} 的 exchange_id 与键不一致"));
+                }
+                if symbol.instrument_id() != p.instrument_id {
+                    return protocol(format!("持仓 {symbol} 的 instrument_id 与键不一致"));
+                }
+                let key = (account.clone(), symbol.clone());
+                let staged = txn
+                    .positions
+                    .touch(&key, &base.positions, &tables.positions, || {
+                        Position::placeholder(account.clone(), symbol)
+                    });
+                let before = position_derived(&staged.value);
+                let created = staged.ensure_present(&mut txn.next_seq);
+                staged
+                    .value
+                    .project_sim(p, created, &mut staged.written, &mut staged.changed);
+                finish_position(staged, !created, &before);
+                return Ok(());
+            }
+            SimFact::Order(order) => {
+                let key = (account.clone(), order.order_id.clone());
+                admit_order(txn, base, tables, key, Report::Local(order), &mut scope)?;
+            }
+            SimFact::Trade(trade) => {
+                let key = (account.clone(), TradeId::from(trade.trade_id.as_str()));
+                admit_trade(txn, base, tables, key, Report::Local(trade), &mut scope)?;
+            }
+        }
+        self.finish_element(txn, base, tables, &scope);
+        Ok(())
+    }
+
     pub(crate) fn finish_element(
         &self,
         txn: &mut Layer,
@@ -372,30 +432,11 @@ impl TradeBook {
     ) {
         for (key, (was_present, before)) in &scope.positions {
             let staged = txn.positions.entries.get_mut(key).expect("本元素已暂存");
-            let after = position_derived(&staged.value);
-            mark_derived(staged, *was_present, &POSITION_DERIVED, before, &after);
-            if POSITION_VOLUMES
-                .iter()
-                .any(|f| staged.written.contains(*f as u16))
-            {
-                POSITION_DERIVED
-                    .iter()
-                    .for_each(|f| staged.written.insert(*f as u16));
-            }
+            finish_position(staged, *was_present, before);
         }
         for (key, (was_present, before)) in &scope.orders {
             let staged = txn.orders.entries.get_mut(key).expect("本元素已暂存");
-            ORDER_DERIVED
-                .iter()
-                .for_each(|f| staged.written.insert(*f as u16));
-            let after = order_derived(&staged.value);
-            mark_derived(
-                staged,
-                *was_present,
-                &ORDER_DERIVED,
-                &before.map(i64::from),
-                &after.map(i64::from),
-            );
+            finish_order(staged, *was_present, before);
         }
         for key in &scope.price_orders {
             let present = txn
@@ -411,12 +452,8 @@ impl TradeBook {
                 .touch(key, &candidate.orders, &tables.orders, || {
                     unreachable!("委托存在")
                 });
-            let mut next = staged.value.clone();
-            next.trade_price = price;
-            let mut assigned = FieldMask::EMPTY;
-            assigned.insert(OrderField::TradePrice as u16);
             let written = staged.written;
-            staged.assign(next, assigned, false);
+            staged.assign_field(OrderField::TradePrice, |o| &mut o.trade_price, price, false);
             if price.is_none() {
                 staged.written = written;
             }
@@ -634,6 +671,10 @@ fn admit_account(
     Ok(())
 }
 
+fn position_symbol(key: &str) -> Result<Symbol> {
+    Symbol::new(key).or_else(|_| protocol(format!("持仓的键不是合约代码：{key:?}")))
+}
+
 fn admit_position(
     txn: &mut Layer,
     base: &Layer,
@@ -643,8 +684,7 @@ fn admit_position(
     node: &Node<'_>,
     scope: &mut ElementScope,
 ) -> Result<()> {
-    let symbol =
-        Symbol::new(key).or_else(|_| protocol(format!("持仓的键不是合约代码：{key:?}")))?;
+    let symbol = position_symbol(key)?;
     let pkey = (account.clone(), symbol.clone());
     let staged = txn
         .positions
@@ -741,23 +781,108 @@ fn require_all<T: Schema>(assigned: FieldMask, required: &[T::Field], what: &str
     }
 }
 
+enum Report<'a, T> {
+    Wire(&'a Node<'a>),
+    Local(&'a T),
+}
+
+fn project_order(next: &mut Order, source: &SimOrder) -> FieldMask {
+    use OrderField as F;
+    let mut assigned = FieldMask::EMPTY;
+    macro_rules! set {
+        ($field:ident, $name:ident, $value:expr) => {{
+            next.$name = $value;
+            assigned.insert(F::$field as u16);
+            next.repr.record(F::$field, false, false);
+        }};
+    }
+    set!(Direction, direction, source.direction);
+    set!(Offset, offset, source.offset);
+    set!(PriceType, price_type, source.price_type);
+    set!(TimeCondition, time_condition, source.time_condition);
+    set!(VolumeCondition, volume_condition, source.volume_condition);
+    set!(
+        ExchangeOrderId,
+        exchange_order_id,
+        source.exchange_order_id.clone()
+    );
+    set!(VolumeOrign, volume_orign, source.volume_orign);
+    set!(VolumeLeft, volume_left, source.volume_left);
+    set!(LastMsg, last_msg, source.last_msg.clone());
+    set!(Status, status, source.status);
+    set!(
+        InsertDateTime,
+        insert_date_time_ns,
+        Some(source.insert_date_time)
+    );
+    if source.is_swap_order {
+        set!(IsSwapOrder, is_swap_order, true);
+    }
+    if source.offset_leg2.is_some() {
+        set!(OffsetLeg2, offset_leg2, source.offset_leg2);
+    }
+    if let Some(price) = source.limit_price {
+        set!(LimitPrice, limit_price, (!price.is_nan()).then_some(price));
+        if price.is_nan() {
+            next.repr.record(F::LimitPrice, true, false);
+        }
+    }
+    assigned
+}
+
+fn project_trade(next: &mut Trade, source: &SimTrade) -> Result<FieldMask> {
+    if source.price.is_nan() {
+        return protocol("trade.*.trades.*.price 不能为 null");
+    }
+    next.exchange_trade_id.clone_from(&source.exchange_trade_id);
+    for (field, value) in [
+        (TradeField::Direction, source.direction.as_str()),
+        (TradeField::Offset, source.offset.as_str()),
+    ] {
+        let node = Node::Str(value.into());
+        next.decode_field(field, &node).map_err(|_| {
+            Error::Protocol(format!(
+                "trade.*.trades.*.{} 的值是{}，类型或取值不符",
+                field.name(),
+                node.kind()
+            ))
+        })?;
+    }
+    next.price = source.price;
+    next.volume = source.volume;
+    next.trade_date_time_ns = source.trade_date_time;
+    let mut assigned = FieldMask::EMPTY;
+    for field in [
+        TradeField::ExchangeTradeId,
+        TradeField::Direction,
+        TradeField::Offset,
+        TradeField::Price,
+        TradeField::Volume,
+        TradeField::TradeDateTime,
+    ] {
+        assigned.insert(field as u16);
+    }
+    Ok(assigned)
+}
+
 fn admit_order(
     txn: &mut Layer,
     base: &Layer,
     tables: &Tables,
     key: OrderKeyOf,
-    node: &Node<'_>,
+    report: Report<'_, SimOrder>,
     scope: &mut ElementScope,
 ) -> Result<()> {
     let (account, order_id) = &key;
     let staged = txn.orders.touch(&key, &base.orders, &tables.orders, || {
         Order::placeholder(account.clone(), order_id.clone(), Symbol::empty())
     });
-    scope
-        .orders
-        .entry(key.clone())
-        .or_insert((staged.present, order_derived(&staged.value)));
-    if *node == Node::Null {
+    let before = (staged.present, order_derived(&staged.value));
+    let local = matches!(&report, Report::Local(_));
+    if !local {
+        scope.orders.entry(key.clone()).or_insert(before);
+    }
+    if matches!(&report, Report::Wire(Node::Null)) {
         staged.remove();
         return Ok(());
     }
@@ -769,33 +894,45 @@ fn admit_order(
     let mut parts = SymbolParts::default();
     let mut next = staged.value.clone();
     let mut extras = Vec::new();
-    let assigned = decode_fields(
-        "orders",
-        &mut next,
-        node,
-        ORDER_REQUIRED,
-        &mut txn.counters.unknown_fields,
-        Some(&mut extras),
-        |name, value| {
-            if name == "order_id" {
-                return match value.as_str() {
-                    Some(v) if v == order_id.as_str() => Ok(true),
-                    _ => protocol(format!("委托 {order_id} 的 order_id 与键不一致")),
-                };
+    let assigned = match report {
+        Report::Local(o) => {
+            if !staged.present || o.symbol != next.symbol || o.symbol.as_str().is_empty() {
+                parts.exchange = Some(o.symbol.exchange_id().to_owned());
+                parts.instrument = Some(o.symbol.instrument_id().to_owned());
             }
-            parts.take(name, value)
-        },
-    )?;
+            project_order(&mut next, o)
+        }
+        Report::Wire(node) => {
+            let assigned = decode_fields(
+                "orders",
+                &mut next,
+                node,
+                ORDER_REQUIRED,
+                &mut txn.counters.unknown_fields,
+                Some(&mut extras),
+                |name, value| {
+                    if name == "order_id" {
+                        return match value.as_str() {
+                            Some(v) if v == order_id.as_str() => Ok(true),
+                            _ => protocol(format!("委托 {order_id} 的 order_id 与键不一致")),
+                        };
+                    }
+                    parts.take(name, value)
+                },
+            )?;
+            next.repr.apply(node);
+            if node.get("hedge_flag_leg2") == Some(&Node::Null) {
+                staged.note_extra("hedge_flag_leg2".into());
+            }
+            assigned
+        }
+    };
     let creating = !staged.present;
     if creating {
         require_all::<Order>(assigned, ORDER_REQUIRED, "委托")?;
     }
     if let Some(symbol) = parts.resolve(&staged.value.symbol, creating)? {
         next.symbol = symbol;
-    }
-    next.repr.apply(node);
-    if node.get("hedge_flag_leg2") == Some(&Node::Null) {
-        staged.note_extra("hedge_flag_leg2".into());
     }
     if request.is_some_and(|r| r != (next.direction, next.offset, next.volume_orign)) {
         txn.counters.order_request_mismatches += 1;
@@ -804,6 +941,9 @@ fn admit_order(
         scope.price_orders.insert(key.clone());
     }
     apply_extras(staged, extras, &mut txn.counters.unknown_fields);
+    if local {
+        finish_order(staged, before.0, &before.1);
+    }
     Ok(())
 }
 
@@ -812,7 +952,7 @@ fn admit_trade(
     base: &Layer,
     tables: &Tables,
     key: TradeKeyOf,
-    node: &Node<'_>,
+    report: Report<'_, SimTrade>,
     scope: &mut ElementScope,
 ) -> Result<()> {
     let (account, trade_id) = &key;
@@ -828,36 +968,48 @@ fn admit_trade(
     if staged.present {
         scope.price_orders.insert(order_key(&staged.value.order_id));
     }
-    if *node == Node::Null {
+    if matches!(&report, Report::Wire(Node::Null)) {
+        if staged.present {
+            txn.fill_index.remove(&key, &staged.value.order_id);
+        }
         staged.remove();
+        txn.fill_index.build_if_large(&txn.trades);
         return Ok(());
     }
     let mut parts = SymbolParts::default();
     let mut order_id = None;
     let mut next = staged.value.clone();
     let mut extras = Vec::new();
-    let assigned = decode_fields(
-        "trades",
-        &mut next,
-        node,
-        TRADE_REQUIRED,
-        &mut txn.counters.unknown_fields,
-        Some(&mut extras),
-        |name, value| match name {
-            "trade_id" => match value.as_str() {
-                Some(v) if v == trade_id.as_str() => Ok(true),
-                _ => protocol(format!("成交 {trade_id} 的 trade_id 与键不一致")),
+    let assigned = match report {
+        Report::Local(o) => {
+            parts.exchange = Some(o.exchange_id.clone());
+            parts.instrument = Some(o.instrument_id.clone());
+            order_id = Some(OrderId::from(o.order_id.as_str()));
+            project_trade(&mut next, o)?
+        }
+        Report::Wire(node) => decode_fields(
+            "trades",
+            &mut next,
+            node,
+            TRADE_REQUIRED,
+            &mut txn.counters.unknown_fields,
+            Some(&mut extras),
+            |name, value| match name {
+                "trade_id" => match value.as_str() {
+                    Some(v) if v == trade_id.as_str() => Ok(true),
+                    _ => protocol(format!("成交 {trade_id} 的 trade_id 与键不一致")),
+                },
+                "order_id" => match value.as_str() {
+                    Some(v) => {
+                        order_id = Some(OrderId::from(v));
+                        Ok(true)
+                    }
+                    None => protocol(format!("成交 {trade_id} 的 order_id 应为字符串")),
+                },
+                _ => parts.take(name, value),
             },
-            "order_id" => match value.as_str() {
-                Some(v) => {
-                    order_id = Some(OrderId::from(v));
-                    Ok(true)
-                }
-                None => protocol(format!("成交 {trade_id} 的 order_id 应为字符串")),
-            },
-            _ => parts.take(name, value),
-        },
-    )?;
+        )?,
+    };
     let creating = !staged.present;
     if creating {
         require_all::<Trade>(assigned, TRADE_REQUIRED, "成交")?;
@@ -884,8 +1036,10 @@ fn admit_trade(
         tracing::warn!(trade_id = %trade_id, "同一成交身份的内容发生变化");
     }
     scope.price_orders.insert(order_key(&next.order_id));
+    txn.fill_index.insert(&key, &next.order_id);
     update(staged, &mut txn.next_seq, next, assigned);
     apply_extras(staged, extras, &mut txn.counters.unknown_fields);
+    txn.fill_index.build_if_large(&txn.trades);
     Ok(())
 }
 
@@ -1216,8 +1370,35 @@ pub(crate) fn published(
     }
 }
 
+fn finish_position(staged: &mut Staged<Position>, was_present: bool, before: &[i64; 3]) {
+    let after = position_derived(&staged.value);
+    mark_derived(staged, was_present, &POSITION_DERIVED, before, &after);
+    if POSITION_VOLUMES
+        .iter()
+        .any(|f| staged.written.contains(*f as u16))
+    {
+        POSITION_DERIVED
+            .iter()
+            .for_each(|f| staged.written.insert(*f as u16));
+    }
+}
+
 fn position_derived(p: &Position) -> [i64; 3] {
     [p.pos_long(), p.pos_short(), p.net()]
+}
+
+fn finish_order(staged: &mut Staged<Order>, was_present: bool, before: &[bool; 3]) {
+    for f in ORDER_DERIVED {
+        staged.written.insert(f as u16);
+    }
+    let after = order_derived(&staged.value);
+    mark_derived(
+        staged,
+        was_present,
+        &ORDER_DERIVED,
+        &before.map(i64::from),
+        &after.map(i64::from),
+    );
 }
 
 fn order_derived(o: &Order) -> [bool; 3] {
@@ -1240,14 +1421,14 @@ fn mark_derived<T: Schema>(
 }
 
 fn trade_price(txn: &Layer, candidate: &Layer, tables: &Tables, order: &OrderKeyOf) -> Option<f64> {
-    let (account, order_id) = order;
+    let order_id = &order.1;
     let keys: BTreeSet<&TradeKeyOf> = tables
-        .trades
-        .entries
-        .keys()
-        .chain(candidate.trades.entries.keys())
-        .chain(txn.trades.entries.keys())
-        .filter(|(a, _)| a == account)
+        .trades_of_order
+        .get(order)
+        .into_iter()
+        .flatten()
+        .chain(candidate.fill_keys(order))
+        .chain(txn.fill_keys(order))
         .collect();
     let mut fills: Vec<(u64, i64, f64)> = keys
         .into_iter()
@@ -1421,7 +1602,7 @@ fn py_float(v: f64) -> String {
     }
 }
 
-fn check_structure(request: &OrderRequest) -> Result<()> {
+pub(crate) fn check_structure(request: &OrderRequest) -> Result<()> {
     if request.volume <= 0 {
         return invalid(format!(
             "下单数量(volume) {} 错误, 请检查 volume 是否填写正确",
@@ -1445,7 +1626,7 @@ fn check_structure(request: &OrderRequest) -> Result<()> {
     Ok(())
 }
 
-fn check_with_quote(
+pub(crate) fn check_with_quote(
     request: &OrderRequest,
     class: Option<&str>,
     combine_supported: bool,
@@ -1892,17 +2073,15 @@ impl TqCore {
             }
             self.market.rights().check_trade(&symbol)?;
         }
-        let class = self
-            .effective_quote(&symbol)
-            .map(|q| class_name(&q.ins_class).to_owned())
-            .filter(|c| !c.is_empty());
+        let class = self.effective_class(&symbol);
+        let class = class.as_ref().map(class_name).filter(|c| !c.is_empty());
         let source = self.trade.source(account)?;
         let combine_supported = kind != AccountKind::LocalSim
             && source
                 .capabilities
                 .iter()
                 .any(|(k, v)| k == "shfe_ine_combination" && *v);
-        check_with_quote(&request, class.as_deref(), combine_supported)?;
+        check_with_quote(&request, class, combine_supported)?;
         let order_id = match &request.order_id {
             Some(id) => id.clone(),
             None => {
@@ -1941,9 +2120,7 @@ impl TqCore {
         if cancel.order_id.as_str().is_empty() {
             return invalid("撤单的 order_id 不能为空");
         }
-        let symbol = self
-            .published_order(&cancel.account, &cancel.order_id)
-            .map(|o| o.symbol);
+        let symbol = self.published_order_symbol(&cancel.account, &cancel.order_id);
         let wire = TradeWire {
             aid: "cancel_order",
             user_id: self.wire_user_of(&cancel.account)?,
@@ -2010,8 +2187,8 @@ impl TqCore {
             }
         }
         let source = ConnectionSource::Trade(account.clone());
-        let packet = trade_packet(&prepared.wire);
-        if !local
+        let packet = (!local).then(|| trade_packet(&prepared.wire));
+        if let Some(packet) = &packet
             && self
                 .outbox
                 .would_exceed(&self.options, packet.as_bytes().len())
@@ -2026,7 +2203,7 @@ impl TqCore {
                     account: account.clone(),
                     order_id,
                 };
-                (action, Some(order.clone()))
+                (action, Some(order))
             }
             PreparedCommand::Cancel(cancel) => {
                 let action = ClientAction::CancelOrder {
@@ -2054,11 +2231,11 @@ impl TqCore {
             &mut self.diagnostics,
             &mut self.flow,
         );
-        if !local {
+        if let Some(packet) = packet {
             self.outbox
                 .push(&source, EffectKind::Command, packet, Some(command));
         }
-        let order = order.map(|o| self.install_pending(&account, &o));
+        let order = order.map(|o| self.install_pending(&account, o));
         Ok(TradeCommit { command, order })
     }
 
@@ -2223,10 +2400,10 @@ impl TqCore {
         Ok(self.trade.login(account)?.0.to_string())
     }
 
-    fn published_order(&self, account: &AccountKey, order_id: &OrderId) -> Option<Order> {
+    fn published_order_symbol(&self, account: &AccountKey, order_id: &OrderId) -> Option<Symbol> {
         let key = (account.clone(), order_id.clone());
         let image = self.tables.orders.entries.get(&key)?.cell.load();
-        image.present.then(|| image.value.clone())
+        image.present.then(|| image.value.symbol.clone())
     }
 
     fn queue_sim(&mut self, account: &AccountKey, command: &PreparedCommand) -> Result<()> {
@@ -2289,24 +2466,29 @@ impl TqCore {
         published.seq = self.candidate.next_seq;
         self.candidate.next_seq += 1;
         let seq = published.seq;
+        if let Some(set) = self.sets.orders.get(account) {
+            set.shift(
+                None,
+                Some((seq, order_id.to_string(), LiveRef::new(cell.clone()))),
+            );
+        }
         self.tables
             .alive_orders
             .entry((account.clone(), request.symbol.clone()))
             .or_default()
             .push((seq, order_id));
-        self.refresh_sets(SetKinds::ORDERS);
         LiveRef::new(cell)
     }
 
-    fn effective_quote(&self, symbol: &Symbol) -> Option<crate::model::Quote> {
+    fn effective_class(&self, symbol: &Symbol) -> Option<crate::model::InstrumentClass> {
         match self.candidate.quotes.entries.get(symbol) {
-            Some(staged) => Some(staged.value.clone()),
+            Some(staged) => Some(staged.value.ins_class.clone()),
             None => self
                 .tables
                 .quotes
                 .entries
                 .get(symbol)
-                .map(|p| p.cell.load().value.clone()),
+                .map(|p| p.cell.load().value.ins_class.clone()),
         }
     }
 }
@@ -2457,7 +2639,7 @@ pub struct LiveSet<T: SetMember> {
 
 struct SetInner<T> {
     account: AccountKey,
-    members: ArcSwap<Vec<Member<T>>>,
+    members: RwLock<Vec<Member<T>>>,
 }
 
 type Member<T> = (u64, String, LiveRef<T>);
@@ -2475,7 +2657,7 @@ impl<T: SetMember> LiveSet<T> {
         Self {
             inner: Arc::new(SetInner {
                 account,
-                members: ArcSwap::from_pointee(Vec::new()),
+                members: RwLock::new(Vec::new()),
             }),
         }
     }
@@ -2483,28 +2665,45 @@ impl<T: SetMember> LiveSet<T> {
         &self.inner.account
     }
     pub fn len(&self) -> usize {
-        self.inner.members.load().len()
+        self.read().len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
     pub fn members(&self) -> Vec<(String, LiveRef<T>)> {
-        let members = self.inner.members.load();
-        members
+        self.read()
             .iter()
             .map(|(_, k, r)| (k.clone(), r.clone()))
             .collect()
     }
     pub fn members_after(&self, seq: Option<u64>) -> Vec<(u64, String, LiveRef<T>)> {
-        let members = self.inner.members.load();
+        let members = self.read();
         let at = seq.map_or(0, |seq| members.partition_point(|(s, _, _)| *s <= seq));
         members[at..].to_vec()
     }
     pub fn is_same(&self, other: &LiveSet<T>) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<Member<T>>> {
+        self.inner
+            .members
+            .read()
+            .expect("集合只在核心里改写，改写中不会 panic")
+    }
     fn store(&self, members: Vec<Member<T>>) {
-        self.inner.members.store(Arc::new(members));
+        *self.inner.members.write().expect("同上") = members;
+    }
+    fn shift(&self, old: Option<u64>, new: Option<Member<T>>) {
+        let mut members = self.inner.members.write().expect("同上");
+        if let Some(seq) = old {
+            let at = members.partition_point(|m| m.0 < seq);
+            debug_assert_eq!(members.get(at).map(|m| m.0), Some(seq));
+            members.remove(at);
+        }
+        if let Some(member) = new {
+            let at = members.partition_point(|m| m.0 < member.0);
+            members.insert(at, member);
+        }
     }
 }
 
@@ -2602,72 +2801,102 @@ fn members_of<K, T: SetMember>(table: &Table<K, T>, mine: impl Fn(&K) -> bool) -
     found
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct SetKinds {
-    positions: bool,
-    orders: bool,
-    trades: bool,
-    exchange_risks: bool,
-    symbol_risks: bool,
+pub(crate) struct SetMoves {
+    positions: Vec<(PositionKeyOf, Option<u64>)>,
+    orders: Vec<(OrderKeyOf, Option<u64>)>,
+    trades: Vec<(TradeKeyOf, Option<u64>)>,
+    exchange_risks: Vec<(ExchangeRiskKeyOf, Option<u64>)>,
+    symbol_risks: Vec<(SymbolRiskKeyOf, Option<u64>)>,
 }
 
-fn moved<T>(value: &VersionRef<T>) -> bool {
-    value.image().born || value.image().died
+fn member_seq<K: Eq + Hash, T>(table: &Table<K, T>, key: &K) -> Option<u64> {
+    table
+        .entries
+        .get(key)
+        .filter(|p| p.cell.load().present)
+        .map(|p| p.seq)
 }
 
-impl SetKinds {
-    pub(crate) const ALL: Self = Self {
-        positions: true,
-        orders: true,
-        trades: true,
-        exchange_risks: true,
-        symbol_risks: true,
-    };
-    const ORDERS: Self = Self {
-        positions: false,
-        orders: true,
-        trades: false,
-        exchange_risks: false,
-        symbol_risks: false,
-    };
+fn moves_before<X: Ord + Clone + Hash, T: SetMember>(
+    sets: &BTreeMap<AccountKey, LiveSet<T>>,
+    staged: &Overlay<(AccountKey, X), T>,
+    table: &Table<(AccountKey, X), T>,
+) -> Vec<((AccountKey, X), Option<u64>)> {
+    staged
+        .entries
+        .keys()
+        .filter(|k| sets.contains_key(&k.0))
+        .map(|k| (k.clone(), member_seq(table, k)))
+        .collect()
+}
 
-    pub(crate) fn of(changes: &[DataChange]) -> Self {
-        let mut k = Self::default();
-        for change in changes {
-            match change {
-                DataChange::Position { value, .. } => k.positions |= moved(value),
-                DataChange::Order { value, .. } => k.orders |= moved(value),
-                DataChange::Trade { value, .. } => k.trades |= moved(value),
-                DataChange::ExchangeRisk { value, .. } => k.exchange_risks |= moved(value),
-                DataChange::SymbolRisk { value, .. } => k.symbol_risks |= moved(value),
-                _ => {}
-            }
+fn moves_after<X: Eq + Hash, T: SetMember>(
+    sets: &BTreeMap<AccountKey, LiveSet<T>>,
+    moves: Vec<((AccountKey, X), Option<u64>)>,
+    table: &Table<(AccountKey, X), T>,
+) {
+    for (key, old) in moves {
+        let new = member_seq(table, &key);
+        if new == old {
+            continue;
         }
-        k
+        let p = &table.entries[&key];
+        let member = new.map(|seq| {
+            let key = p.cell.load().value.member_of().1;
+            (seq, key, LiveRef::new(p.cell.clone()))
+        });
+        sets[&key.0].shift(old, member);
+    }
+}
+
+impl Sets {
+    pub(crate) fn before_install(&self, candidate: &Layer, tables: &Tables) -> SetMoves {
+        SetMoves {
+            positions: moves_before(&self.positions, &candidate.positions, &tables.positions),
+            orders: moves_before(&self.orders, &candidate.orders, &tables.orders),
+            trades: moves_before(&self.trades, &candidate.trades, &tables.trades),
+            exchange_risks: moves_before(
+                &self.exchange_risks,
+                &candidate.exchange_risks,
+                &tables.exchange_risks,
+            ),
+            symbol_risks: moves_before(
+                &self.symbol_risks,
+                &candidate.symbol_risks,
+                &tables.symbol_risks,
+            ),
+        }
+    }
+
+    pub(crate) fn after_install(&self, moves: SetMoves, tables: &Tables) {
+        moves_after(&self.positions, moves.positions, &tables.positions);
+        moves_after(&self.orders, moves.orders, &tables.orders);
+        moves_after(&self.trades, moves.trades, &tables.trades);
+        moves_after(
+            &self.exchange_risks,
+            moves.exchange_risks,
+            &tables.exchange_risks,
+        );
+        moves_after(&self.symbol_risks, moves.symbol_risks, &tables.symbol_risks);
     }
 }
 
 impl TqCore {
-    pub(crate) fn refresh_sets(&mut self, kinds: SetKinds) {
+    fn refresh_sets(&mut self) {
         let t = &self.tables;
-        for (a, set) in self.sets.positions.iter().filter(|_| kinds.positions) {
+        for (a, set) in &self.sets.positions {
             set.store(members_of(&t.positions, |k| k.0 == *a));
         }
-        for (a, set) in self.sets.orders.iter().filter(|_| kinds.orders) {
+        for (a, set) in &self.sets.orders {
             set.store(members_of(&t.orders, |k| k.0 == *a));
         }
-        for (a, set) in self.sets.trades.iter().filter(|_| kinds.trades) {
+        for (a, set) in &self.sets.trades {
             set.store(members_of(&t.trades, |k| k.0 == *a));
         }
-        for (a, set) in self
-            .sets
-            .exchange_risks
-            .iter()
-            .filter(|_| kinds.exchange_risks)
-        {
+        for (a, set) in &self.sets.exchange_risks {
             set.store(members_of(&t.exchange_risks, |k| k.0 == *a));
         }
-        for (a, set) in self.sets.symbol_risks.iter().filter(|_| kinds.symbol_risks) {
+        for (a, set) in &self.sets.symbol_risks {
             set.store(members_of(&t.symbol_risks, |k| k.0 == *a));
         }
     }
@@ -2685,7 +2914,7 @@ impl TqCore {
         }
         let set = LiveSet::new(account.clone());
         sets.insert(account.clone(), set.clone());
-        self.refresh_sets(SetKinds::ALL);
+        self.refresh_sets();
         Ok(set)
     }
 

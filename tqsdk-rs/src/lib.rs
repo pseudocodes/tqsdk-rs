@@ -10,9 +10,13 @@ mod market;
 mod model;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 mod native;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+mod offline;
 mod option;
 mod protocol;
 mod query;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+mod replay;
 mod risk;
 mod sim;
 mod status;
@@ -85,6 +89,16 @@ pub mod component {
     pub use crate::native::{
         HistoryCache, HistoryCacheFormat, HistoryCacheOptions, HttpExecutor, HttpResponse,
         PumpOutcome, Session, SessionOptions,
+    };
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub use crate::offline::OfflineCase;
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[doc(hidden)]
+    pub use crate::replay::{ImmediateOrder, ImmediateReplay, ReplayExport, replay_for_export};
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub use crate::replay::{
+        ReplayAction, ReplayCommand, ReplayCommandRecord, ReplayDiagnostics, ReplayOrderRecord,
+        ReplayResult, ReplayRun, replay_orders,
     };
     pub use crate::task::{
         ChaseSpec, InsertSpec, TargetPosSpec, TaskAction, TaskChannels, TaskClock, TaskError,

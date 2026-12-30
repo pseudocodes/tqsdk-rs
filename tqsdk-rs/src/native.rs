@@ -1100,6 +1100,7 @@ pub struct Session {
     core: TqCore,
     transport: Box<dyn DynTransport>,
     background: Option<Background>,
+    prefetch_history: bool,
     options: SessionOptions,
     auth: Option<AuthSession>,
     login: Option<LoginTask>,
@@ -1197,6 +1198,7 @@ impl Session {
         Ok(Self {
             core,
             transport,
+            prefetch_history: background.is_some(),
             background,
             options,
             auth,
@@ -1362,7 +1364,7 @@ impl Session {
         deadline: Option<Instant>,
         staged_before: usize,
     ) -> Result<PumpOutcome> {
-        self.core.backtest_status()?;
+        self.core.driver()?;
         if self.closed {
             return Err(Error::Closed);
         }
@@ -1391,7 +1393,12 @@ impl Session {
             if self.core.staged_envelopes() > staged_before {
                 return Ok(PumpOutcome::Updated);
             }
-            match self.core.backtest_advance() {
+            let progress = if fed && self.prefetch_history {
+                self.advance_with_prefetch()
+            } else {
+                self.core.backtest_advance()
+            };
+            match progress {
                 Ok(BacktestStep::Admitted) => return Ok(PumpOutcome::Updated),
                 Ok(BacktestStep::Finished) => return Ok(PumpOutcome::Finished),
                 Ok(BacktestStep::NeedData | BacktestStep::Idle) => {}
@@ -1409,6 +1416,21 @@ impl Session {
                 Waited::Woken => return Ok(PumpOutcome::Woken),
             }
         }
+    }
+
+    fn advance_with_prefetch(&mut self) -> Result<BacktestStep> {
+        use crate::backtest::Prepared;
+        let mut batch = self.core.prepare_backtest(true)?;
+        if matches!(batch, Prepared::Prefetch) {
+            let pages = self.core.take_history_prefetch();
+            self.send_packets(pages);
+            batch = self.core.prepare_backtest(false)?;
+        }
+        if matches!(batch, Prepared::Batch { .. } | Prepared::Minute(_)) {
+            let pages = self.core.take_history_prefetch();
+            self.send_packets(pages);
+        }
+        self.core.admit_backtest(batch)
     }
 
     fn start(&mut self) -> Result<()> {
@@ -1456,7 +1478,7 @@ impl Session {
         self.poll_login()?;
         self.check_timers()?;
         self.poll_auth()?;
-        self.drain_transport();
+        self.drain_transport()?;
         self.handle_events();
         let now = self.now();
         self.core.set_clock(now);
@@ -1816,13 +1838,15 @@ impl Session {
         Ok(())
     }
 
-    fn drain_transport(&mut self) {
+    fn drain_transport(&mut self) -> Result<()> {
         let waker = Waker::from(self.waker.clone());
         let mut cx = Context::from_waker(&waker);
         loop {
             match self.transport.next().as_mut().poll(&mut cx) {
                 Poll::Ready(Ok(Some(event))) => self.inbox.push_back(event),
-                Poll::Ready(Ok(None) | Err(_)) | Poll::Pending => return,
+                Poll::Ready(Ok(None)) => return Err(Error::Connection("事件源已结束".into())),
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Pending => return Ok(()),
             }
         }
     }
@@ -1914,8 +1938,8 @@ impl Session {
         Ok(())
     }
 
-    fn flush_outbound(&mut self) -> Result<()> {
-        for outbound in self.core.take_outbound()? {
+    fn send_packets(&mut self, packets: Vec<crate::transport::Outbound>) {
+        for outbound in packets {
             let Some(i) = self.routes.iter().position(|r| r.source == outbound.source) else {
                 continue;
             };
@@ -1932,6 +1956,11 @@ impl Session {
             }
             self.writes.insert(id, i);
         }
+    }
+
+    fn flush_outbound(&mut self) -> Result<()> {
+        let packets = self.core.take_outbound()?;
+        self.send_packets(packets);
         for i in 0..self.routes.len() {
             let source = self.routes[i].source.clone();
             if !matches!(source, ConnectionSource::Trade(_)) {
@@ -2027,7 +2056,9 @@ impl Session {
                 _ => None,
             })
             .min();
-        self.drain_transport();
+        if let Err(e) = self.drain_transport() {
+            return Err(self.terminate(e));
+        }
         if !self.inbox.is_empty() {
             return Ok(Waited::More);
         }
@@ -2059,7 +2090,9 @@ impl Session {
         .min()
         .filter(|_| self.options.clock.is_none());
         loop {
-            self.drain_transport();
+            if let Err(e) = self.drain_transport() {
+                return Err(self.terminate(e));
+            }
             if self.waker.requested.swap(false, Ordering::AcqRel) {
                 return Ok(Waited::Woken);
             }

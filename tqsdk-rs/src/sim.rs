@@ -304,6 +304,7 @@ pub struct SimLedger {
     user_margin: HashMap<Symbol, f64>,
     user_commission: HashMap<Symbol, f64>,
     saved: Option<Box<State>>,
+    saved_trades: Option<usize>,
     precondition_failures: u64,
     facts: Vec<SimFact>,
     events: Vec<SimOrder>,
@@ -378,34 +379,78 @@ fn option_margin(quote: &SimQuote, last_price: f64, underlying_last_price: f64) 
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Frozen {
+    margin: f64,
+    premium: f64,
+}
+
+struct Execution<'a> {
+    symbol: &'a Symbol,
+    direction: Direction,
+    offset: Offset,
+    volume: i64,
+    price: f64,
+    commission: f64,
+    frozen: Frozen,
+}
+
+impl Execution<'_> {
+    fn trade(&self, user_id: &str, order_id: &OrderId, time: SimTime) -> SimTrade {
+        let id = format!("{}|{}", order_id.as_str(), self.volume);
+        SimTrade {
+            user_id: user_id.to_owned(),
+            order_id: order_id.as_str().to_owned(),
+            trade_id: id.clone(),
+            exchange_trade_id: id,
+            exchange_id: self.symbol.exchange_id().to_owned(),
+            instrument_id: self.symbol.instrument_id().to_owned(),
+            direction: wire(DIRECTION, self.direction).to_owned(),
+            offset: wire(OFFSET, self.offset).to_owned(),
+            price: self.price,
+            volume: self.volume,
+            trade_date_time: time.trade_timestamp(),
+            commission: self.commission,
+        }
+    }
+}
+
 fn shfe_like(exchange: &str) -> bool {
     matches!(exchange, "SHFE" | "INE")
 }
 
 pub fn in_trading_time(trading_time: &TradingTime, time: SimTime) -> bool {
+    let day = crate::core::trading_day_start_ns(time.current_datetime_ns);
+    let now = time.trade_timestamp();
+    trading_intervals(trading_time, day).any(|(start, end)| start <= now && now < end)
+}
+
+pub(crate) fn trading_intervals(
+    trading_time: &TradingTime,
+    current: i64,
+) -> impl Iterator<Item = (i64, i64)> + '_ {
     const DAY_NS: i64 = 86_400_000_000_000;
     const ORIGIN: i64 = 631_123_200_000_000_000;
-    let current = crate::core::trading_day_start_ns(time.current_datetime_ns);
     let mut start = current - 21_600_000_000_000;
     let weekday = (start - ORIGIN).div_euclid(DAY_NS).rem_euclid(7);
     if weekday >= 5 {
         start -= DAY_NS * (weekday - 4);
     }
     let last = crate::core::trading_day_start_ns(start - 1);
-    let now = time.trade_timestamp();
-    let within = |base: i64, periods: &[[String; 2]]| {
-        periods.iter().any(|[a, b]| {
-            let at = |s: &str| {
-                let p: Vec<i64> = s.split(':').map(|x| x.parse().unwrap_or(0)).collect();
-                base + (p[0] * 3600
-                    + p.get(1).copied().unwrap_or(0) * 60
-                    + p.get(2).copied().unwrap_or(0))
-                    * 1_000_000_000
-            };
-            at(a) <= now && now < at(b)
-        })
+    let at = |s: &str| {
+        let mut parts = s.split(':').map(|x| x.parse::<i64>().unwrap_or(0));
+        let hours = parts.next().unwrap_or(0);
+        let minutes = parts.next().unwrap_or(0);
+        let seconds = parts.next().unwrap_or(0);
+        (hours * 3600 + minutes * 60 + seconds) * 1_000_000_000
     };
-    within(current, &trading_time.day) || within(last, &trading_time.night)
+    [(current, &trading_time.day), (last, &trading_time.night)]
+        .into_iter()
+        .flat_map(move |(base, periods)| {
+            periods
+                .iter()
+                .map(move |[a, b]| (base + at(a), base + at(b)))
+        })
 }
 
 impl SimLedger {
@@ -445,6 +490,7 @@ impl SimLedger {
             user_margin: HashMap::new(),
             user_commission: HashMap::new(),
             saved: None,
+            saved_trades: None,
             precondition_failures: 0,
             facts: Vec::new(),
             events: Vec::new(),
@@ -479,15 +525,25 @@ impl SimLedger {
     }
 
     pub fn checkpoint(&mut self) {
+        let trades = std::mem::take(&mut self.state.trades);
         self.saved = Some(Box::new(self.state.clone()));
+        self.saved_trades = Some(trades.len());
+        self.state.trades = trades;
     }
     pub fn rollback(&mut self) {
-        if let Some(state) = self.saved.take() {
-            self.state = *state;
+        let Some(mut state) = self.saved.take() else {
+            return;
+        };
+        if let Some(n) = self.saved_trades.take() {
+            debug_assert!(self.state.trades.len() >= n, "当日成交只追加");
+            self.state.trades.truncate(n);
+            state.trades = std::mem::take(&mut self.state.trades);
         }
+        self.state = *state;
     }
     pub fn commit(&mut self) {
         self.saved = None;
+        self.saved_trades = None;
     }
 
     pub fn set_user_margin(&mut self, symbol: &Symbol, margin: f64) {
@@ -546,11 +602,25 @@ impl SimLedger {
         let p = self.ensure_position(&symbol);
         let mut order = self.generate_order(input, time);
         self.events.push(order.clone());
-        self.check_insert_order(&mut order, p, time);
-        if order.status == OrderStatus::Finished {
-            self.events.push(order.clone());
+        let tradable = in_trading_time(&self.state.quotes[&symbol].trading_time, time);
+        let frozen = match self.reserve_order(&input.request, p, tradable) {
+            Err(reason) => {
+                order.last_msg = reason.to_owned();
+                order.status = OrderStatus::Finished;
+                self.facts.push(SimFact::Order(order.clone()));
+                self.events.push(order);
+                return self.results(SimEventCause::InsertOrder);
+            }
+            Ok(value) => value,
+        };
+        order.frozen_margin = frozen.margin;
+        order.frozen_premium = frozen.premium;
+        self.push(if order.offset == Offset::Open {
+            Path::Account
         } else {
-            self.on_insert_order(&order, p);
+            Path::Position(p)
+        });
+        {
             let book = self.book_mut(&symbol);
             let index = match book.iter().position(|o| o.order_id == order.order_id) {
                 Some(i) => {
@@ -592,6 +662,44 @@ impl SimLedger {
         self.results(SimEventCause::CancelOrder)
     }
 
+    pub(crate) fn refresh_book(
+        &mut self,
+        symbol: &Symbol,
+        q: &crate::model::Quote,
+        costs: SimCosts,
+    ) -> bool {
+        let Some(old) = self.state.quotes.get_mut(symbol) else {
+            return false;
+        };
+        let exchange = if q.exchange_id.is_empty() {
+            symbol.exchange_id()
+        } else {
+            &q.exchange_id
+        };
+        if !matches!(
+            q.ins_class,
+            InstrumentClass::Future | InstrumentClass::Index
+        ) || old.ins_class != q.ins_class
+            || old.exchange_id.as_str() != exchange
+            || old.product_id != q.product_id
+            || old.volume_multiple != q.volume_multiple.unwrap_or(0)
+            || old.price_tick.to_bits() != q.price_tick.unwrap_or(f64::NAN).to_bits()
+            || old.trading_time != q.trading_time
+            || old.underlying_symbol != q.underlying_symbol
+            || old.strike_price.to_bits() != q.strike_price.unwrap_or(f64::NAN).to_bits()
+            || old.option_class != q.option_class
+            || old.margin.map(f64::to_bits) != costs.0.map(f64::to_bits)
+            || old.commission.map(f64::to_bits) != costs.1.map(f64::to_bits)
+        {
+            return false;
+        }
+        old.datetime_ns = q.datetime_ns;
+        old.last_price = q.last_price.unwrap_or(f64::NAN);
+        old.ask_price1 = q.ask_price1.unwrap_or(f64::NAN);
+        old.bid_price1 = q.bid_price1.unwrap_or(f64::NAN);
+        true
+    }
+
     pub fn update_quotes(
         &mut self,
         symbol: &Symbol,
@@ -616,11 +724,16 @@ impl SimLedger {
                 i += 1;
             }
         }
-        self.on_update_quotes(symbol, p);
+        self.revalue(symbol, p);
+        self.push(Path::Position(p));
+        self.push(Path::Account);
         self.results(SimEventCause::MatchOrder)
     }
 
     pub fn settle(&mut self) -> (SimOutput, SimDayLog) {
+        if let (Some(n), Some(saved)) = (self.saved_trades.take(), self.saved.as_mut()) {
+            saved.trades.extend_from_slice(&self.state.trades[..n]);
+        }
         let log = SimDayLog {
             trades: std::mem::take(&mut self.state.trades),
             account: self.state.account.clone(),
@@ -797,19 +910,21 @@ impl SimLedger {
         order
     }
 
-    fn check_insert_order(&mut self, order: &mut SimOrder, p: usize, time: SimTime) {
+    fn reserve_order(
+        &mut self,
+        order: &OrderRequest,
+        p: usize,
+        tradable: bool,
+    ) -> Result<Frozen, &'static str> {
         let quote = &self.state.quotes[&order.symbol];
         if (quote.commission.is_none() || quote.margin.is_none()) && !quote.is_option() {
-            order.last_msg =
-                "不支持的合约类型，TqSim 目前不支持组合，股票，etf期权模拟交易".to_owned();
-            order.status = OrderStatus::Finished;
+            return Err("不支持的合约类型，TqSim 目前不支持组合，股票，etf期权模拟交易");
         }
-        if order.alive() && !in_trading_time(&quote.trading_time, time) {
-            order.last_msg = "下单失败, 不在可交易时间段内".to_owned();
-            order.status = OrderStatus::Finished;
+        if !tradable {
+            return Err("下单失败, 不在可交易时间段内");
         }
         let position = &self.state.positions[p];
-        if order.alive() && order.offset != Offset::Open {
+        if order.offset != Offset::Open {
             let buy = order.direction == Direction::Buy;
             if shfe_like(order.symbol.exchange_id()) {
                 if order.offset == Offset::CloseToday {
@@ -818,8 +933,8 @@ impl SimLedger {
                     } else {
                         position.volume_long_today - position.volume_long_frozen_today
                     };
-                    if available < order.volume_orign {
-                        order.last_msg = "平今仓手数不足".to_owned();
+                    if available < order.volume {
+                        return Err("平今仓手数不足");
                     }
                 }
                 if order.offset == Offset::Close {
@@ -828,8 +943,8 @@ impl SimLedger {
                     } else {
                         position.volume_long_his - position.volume_long_frozen_his
                     };
-                    if available < order.volume_orign {
-                        order.last_msg = "平昨仓手数不足".to_owned();
+                    if available < order.volume {
+                        return Err("平昨仓手数不足");
                     }
                 }
             } else {
@@ -838,54 +953,43 @@ impl SimLedger {
                 } else {
                     position.volume_long - position.volume_long_frozen
                 };
-                if available < order.volume_orign {
-                    order.last_msg = "平仓手数不足".to_owned();
+                if available < order.volume {
+                    return Err("平仓手数不足");
                 }
             }
-            if order.last_msg.ends_with("手数不足") {
-                order.status = OrderStatus::Finished;
-            }
-        }
-        if order.alive() && order.offset == Offset::Open {
+            self.freeze_position(order, p);
+            Ok(Frozen::default())
+        } else {
+            let mut frozen = Frozen::default();
             if quote.is_option() {
                 if order.direction == Direction::Sell {
                     let underlying = self
                         .underlying(&order.symbol)
                         .map_or(f64::NAN, |u| u.last_price);
-                    order.frozen_margin = order.volume_orign as f64
-                        * option_margin(quote, quote.last_price, underlying);
+                    frozen.margin =
+                        order.volume as f64 * option_margin(quote, quote.last_price, underlying);
                 } else {
                     let price = if order.price_type == PriceType::Market {
                         quote.last_price
                     } else {
                         order.limit_price.unwrap_or(f64::NAN)
                     };
-                    order.frozen_premium = order.volume_orign as f64 * quote.multiple() * price;
+                    frozen.premium = order.volume as f64 * quote.multiple() * price;
                 }
             } else {
-                order.frozen_margin =
-                    order.volume_orign as f64 * self.margin_per_lot(&order.symbol);
+                frozen.margin = order.volume as f64 * self.margin_per_lot(&order.symbol);
             }
-            if order.frozen_margin + order.frozen_premium > self.state.account.available {
-                order.frozen_margin = 0.0;
-                order.frozen_premium = 0.0;
-                order.last_msg = "开仓资金不足".to_owned();
-                order.status = OrderStatus::Finished;
+            if frozen.margin + frozen.premium > self.state.account.available {
+                return Err("开仓资金不足");
             }
-        }
-        if order.status == OrderStatus::Finished {
-            self.facts.push(SimFact::Order(order.clone()));
+            self.adjust_account_by_order(frozen.margin, frozen.premium);
+            Ok(frozen)
         }
     }
 
-    fn on_insert_order(&mut self, order: &SimOrder, p: usize) {
-        if order.offset == Offset::Open {
-            self.adjust_account_by_order(order.frozen_margin, order.frozen_premium);
-            self.push(Path::Account);
-            return;
-        }
+    fn freeze_position(&mut self, order: &OrderRequest, p: usize) {
         let position = &mut self.state.positions[p];
-        let volume = order.volume_orign;
+        let volume = order.volume;
         if shfe_like(order.symbol.exchange_id()) {
             let today = order.offset == Offset::CloseToday;
             match (order.direction, today) {
@@ -912,16 +1016,17 @@ impl SimLedger {
             }
         }
         adjust_position_volume_frozen(position);
-        self.push(Path::Position(p));
     }
 
-    fn match_order(&mut self, symbol: &Symbol, index: usize, p: usize, time: SimTime) {
-        let quote = &self.state.quotes[symbol];
-        let order = &self.book(symbol)[index];
-        debug_assert!(order.alive());
-        let (ask, bid) = quote.price_range();
-        let buy = order.direction == Direction::Buy;
-        let price = match order.price_type {
+    fn match_price(
+        (ask, bid): (f64, f64),
+        direction: Direction,
+        price_type: PriceType,
+        limit_price: Option<f64>,
+        time_condition: TimeCondition,
+    ) -> Option<(f64, &'static str)> {
+        let buy = direction == Direction::Buy;
+        let price = match price_type {
             PriceType::Market | PriceType::Best | PriceType::FiveLevel => {
                 if buy {
                     ask
@@ -929,74 +1034,127 @@ impl SimLedger {
                     bid
                 }
             }
-            PriceType::Limit => order.limit_price.unwrap_or(f64::NAN),
+            PriceType::Limit => limit_price.unwrap_or(f64::NAN),
         };
         let mut status = None;
-        if order.price_type == PriceType::Market && price.is_nan() {
+        if price_type == PriceType::Market && price.is_nan() {
             status = Some("市价指令剩余撤销");
         }
-        if order.time_condition == TimeCondition::Ioc && (buy && price < ask || !buy && price > bid)
-        {
+        if time_condition == TimeCondition::Ioc && (buy && price < ask || !buy && price > bid) {
             status = Some("已撤单报单已提交");
         }
         if buy && price >= ask || !buy && price <= bid {
             status = Some("全部成交");
         }
-        let Some(last_msg) = status else { return };
+        status.map(|message| (price, message))
+    }
+
+    fn match_order(&mut self, symbol: &Symbol, index: usize, p: usize, time: SimTime) {
+        let order = &self.book(symbol)[index];
+        debug_assert!(order.alive());
+        let Some((price, last_msg)) = Self::match_price(
+            self.state.quotes[symbol].price_range(),
+            order.direction,
+            order.price_type,
+            order.limit_price,
+            order.time_condition,
+        ) else {
+            return;
+        };
         let mut order = self.book_mut(symbol).remove(index);
         order.last_msg = last_msg.to_owned();
         order.status = OrderStatus::Finished;
         if last_msg == "全部成交" {
-            let trade = self.generate_trade(&order, price, time);
+            let fill = Execution {
+                symbol,
+                direction: order.direction,
+                offset: order.offset,
+                volume: order.volume_left,
+                price,
+                commission: order.volume_left as f64 * self.commission_per_lot(symbol),
+                frozen: Frozen {
+                    margin: order.frozen_margin,
+                    premium: order.frozen_premium,
+                },
+            };
+            let trade = fill.trade(&order.user_id, &order.order_id, time);
             self.state.trades.push(trade.clone());
-            if self.state.positions[p].last_price.is_nan() {
-                self.state.positions[p].last_price = price;
-            }
-            self.on_order_traded(&mut order, &trade, symbol, p);
+            order.frozen_margin = 0.0;
+            order.frozen_premium = 0.0;
+            order.volume_left = 0;
+            self.facts.push(SimFact::Trade(trade));
+            self.facts.push(SimFact::Order(order.clone()));
+            self.apply_execution(&fill, p);
+            self.push(Path::Position(p));
+            self.push(Path::Account);
         } else {
             self.on_order_failed(symbol, &mut order);
         }
         self.events.push(order);
     }
 
-    fn generate_trade(&self, order: &SimOrder, price: f64, time: SimTime) -> SimTrade {
-        let id = format!("{}|{}", order.order_id.as_str(), order.volume_left);
-        SimTrade {
-            user_id: order.user_id.clone(),
-            order_id: order.order_id.as_str().to_owned(),
-            trade_id: id.clone(),
-            exchange_trade_id: id,
-            exchange_id: order.symbol.exchange_id().to_owned(),
-            instrument_id: order.symbol.instrument_id().to_owned(),
-            direction: wire(DIRECTION, order.direction).to_owned(),
-            offset: wire(OFFSET, order.offset).to_owned(),
-            price,
-            volume: order.volume_left,
-            trade_date_time: time.trade_timestamp(),
-            commission: order.volume_left as f64 * self.commission_per_lot(&order.symbol),
-        }
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub(crate) fn crosses_open(req: &OrderRequest, open: f64, tick: f64) -> bool {
+        let book = (open + tick, open - tick);
+        book.0.is_finite()
+            && book.1.is_finite()
+            && matches!(
+                Self::match_price(book, req.direction, req.price_type, req.limit_price, req.time_condition),
+                Some((p, "全部成交")) if p.is_finite()
+            )
     }
 
-    fn on_order_traded(
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub(crate) fn immediate(
         &mut self,
-        order: &mut SimOrder,
-        trade: &SimTrade,
-        symbol: &Symbol,
-        p: usize,
-    ) {
-        let (origin_frozen_margin, origin_frozen_premium) =
-            (order.frozen_margin, order.frozen_premium);
-        order.frozen_margin = 0.0;
-        order.frozen_premium = 0.0;
-        order.volume_left = 0;
-        self.facts.push(SimFact::Trade(trade.clone()));
-        self.facts.push(SimFact::Order(order.clone()));
-        let quote = self.state.quotes[symbol].clone();
+        request: &OrderRequest,
+        tradable: bool,
+    ) -> Option<Result<(f64, f64), &'static str>> {
+        let symbol = &request.symbol;
+        let (price, message) = Self::match_price(
+            self.state.quotes.get(symbol)?.price_range(),
+            request.direction,
+            request.price_type,
+            request.limit_price,
+            request.time_condition,
+        )?;
+        if message != "全部成交" || !price.is_finite() {
+            return None;
+        }
+        let frozen = match self.reserve_order(request, 0, tradable) {
+            Ok(frozen) => frozen,
+            Err(reason) => return Some(Err(reason)),
+        };
+        let fill = Execution {
+            symbol,
+            direction: request.direction,
+            offset: request.offset,
+            volume: request.volume,
+            price,
+            commission: request.volume as f64 * self.commission_per_lot(symbol),
+            frozen,
+        };
+        self.apply_execution(&fill, 0);
+        Some(Ok((price, fill.commission)))
+    }
+
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub(crate) fn take_replay_trades(&mut self) -> Vec<SimTrade> {
+        debug_assert!(self.saved.is_none());
+        std::mem::take(&mut self.state.trades)
+    }
+
+    fn apply_execution(&mut self, trade: &Execution<'_>, p: usize) {
+        if self.state.positions[p].last_price.is_nan() {
+            self.state.positions[p].last_price = trade.price;
+        }
+        let symbol = trade.symbol;
+        let quote = &self.state.quotes[symbol];
         let multiple = quote.multiple();
-        let volume = order.volume_orign;
+        let volume = trade.volume;
         let premium = if quote.is_option() {
             let premium = trade.price * trade.volume as f64 * multiple;
-            if trade.direction == "BUY" {
+            if trade.direction == Direction::Buy {
                 -premium
             } else {
                 premium
@@ -1004,10 +1162,10 @@ impl SimLedger {
         } else {
             0.0
         };
-        if order.offset == Offset::Open {
+        if trade.offset == Offset::Open {
             let position = &mut self.state.positions[p];
             let cost = trade.price * volume as f64 * multiple;
-            if order.direction == Direction::Buy {
+            if trade.direction == Direction::Buy {
                 position.volume_long_today += volume;
                 position.open_cost_long += cost;
                 position.position_cost_long += cost;
@@ -1016,9 +1174,9 @@ impl SimLedger {
                 position.open_cost_short += cost;
                 position.position_cost_short += cost;
             }
-            self.adjust_account_by_order(-origin_frozen_margin, -origin_frozen_premium);
+            self.adjust_account_by_order(-trade.frozen.margin, -trade.frozen.premium);
             self.adjust_account_by_trade(trade.commission, 0.0, premium);
-            let (buy_open, sell_open) = if order.direction == Direction::Buy {
+            let (buy_open, sell_open) = if trade.direction == Direction::Buy {
                 (volume, 0)
             } else {
                 (0, volume)
@@ -1043,9 +1201,9 @@ impl SimLedger {
             );
         } else {
             let position = &mut self.state.positions[p];
-            let buy = order.direction == Direction::Buy;
-            if shfe_like(order.symbol.exchange_id()) {
-                match (buy, order.offset == Offset::CloseToday) {
+            let buy = trade.direction == Direction::Buy;
+            if shfe_like(symbol.exchange_id()) {
+                match (buy, trade.offset == Offset::CloseToday) {
                     (true, true) => {
                         position.volume_short_frozen_today -= volume;
                         position.volume_short_today -= volume;
@@ -1093,7 +1251,7 @@ impl SimLedger {
             }
             let close_profit = if quote.is_option() {
                 0.0
-            } else if trade.direction == "SELL" {
+            } else if trade.direction == Direction::Sell {
                 (trade.price - position.position_price_long) * trade.volume as f64 * multiple
             } else {
                 (position.position_price_short - trade.price) * trade.volume as f64 * multiple
@@ -1109,8 +1267,6 @@ impl SimLedger {
             };
             self.adjust_position_account(symbol, p, pre_last, 0.0, pre_underlying, 0.0, deltas);
         }
-        self.push(Path::Position(p));
-        self.push(Path::Account);
     }
 
     fn on_order_failed(&mut self, symbol: &Symbol, order: &mut SimOrder) {
@@ -1154,11 +1310,48 @@ impl SimLedger {
         self.push(Path::Position(p));
     }
 
-    fn on_update_quotes(&mut self, symbol: &Symbol, p: usize) {
-        let quote = self.state.quotes[symbol].clone();
-        let underlying = self.underlying(symbol).cloned();
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub(crate) fn replay_book(
+        &mut self,
+        symbol: &Symbol,
+        time: SimTime,
+        ns: i64,
+        last: f64,
+        mid: f64,
+        tick: f64,
+    ) -> SimOutput {
+        let q = self.state.quotes.get_mut(symbol).expect("合约已就绪");
+        q.datetime_ns = Some(ns);
+        q.last_price = last;
+        q.ask_price1 = mid + tick;
+        q.bid_price1 = mid - tick;
+        self.update_quotes(symbol, &[], time)
+    }
+
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub(crate) fn mark_bar(&mut self, symbol: &Symbol, time: i64, last: f64, tick: f64) {
+        debug_assert_eq!(self.state.positions.len(), 1);
+        debug_assert!(self.book(symbol).is_empty());
+        let quote = self
+            .state
+            .quotes
+            .get_mut(symbol)
+            .expect("首笔委托前报价已经就绪");
+        quote.datetime_ns = Some(time);
+        quote.bid_price1 = last - tick;
+        quote.ask_price1 = last + tick;
+        quote.last_price = last;
+        if self.state.positions[0].last_price.to_bits() != last.to_bits() {
+            self.revalue(symbol, 0);
+        }
+    }
+
+    fn revalue(&mut self, symbol: &Symbol, p: usize) {
+        let quote = &self.state.quotes[symbol];
+        let last = quote.last_price;
+        let underlying = self.underlying(symbol);
         let position = &self.state.positions[p];
-        let underlying_last_price = match &underlying {
+        let underlying_last_price = match underlying {
             None => f64::NAN,
             Some(u) if u.last_price.is_nan() => {
                 if position.underlying_last_price.is_nan() {
@@ -1171,7 +1364,7 @@ impl SimLedger {
         };
         let future_margin = self.margin_per_lot(symbol);
         if position.volume_long > 0 || position.volume_short > 0 {
-            if position.last_price != quote.last_price
+            if position.last_price != last
                 || (future_margin.is_nan() || future_margin != position.future_margin)
                 || (underlying.is_some() && underlying_last_price != position.underlying_last_price)
             {
@@ -1181,24 +1374,22 @@ impl SimLedger {
                     symbol,
                     p,
                     pre_last,
-                    quote.last_price,
+                    last,
                     pre_underlying,
                     underlying_last_price,
                     Deltas::default(),
                 );
                 let position = &mut self.state.positions[p];
                 position.future_margin = future_margin;
-                position.last_price = quote.last_price;
+                position.last_price = last;
                 position.underlying_last_price = underlying_last_price;
             }
         } else {
             let position = &mut self.state.positions[p];
             position.future_margin = future_margin;
-            position.last_price = quote.last_price;
+            position.last_price = last;
             position.underlying_last_price = underlying_last_price;
         }
-        self.push(Path::Position(p));
-        self.push(Path::Account);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1212,7 +1403,7 @@ impl SimLedger {
         underlying_last_price: f64,
         d: Deltas,
     ) {
-        let quote = self.state.quotes[symbol].clone();
+        let quote = &self.state.quotes[symbol];
         let multiple = quote.multiple();
         let future_margin = self.margin_per_lot(symbol);
         let position = &self.state.positions[p];
@@ -1249,7 +1440,7 @@ impl SimLedger {
             if quote.is_option() {
                 c.market_value_short = -last_price * d.sell_open as f64 * multiple;
                 c.margin_short =
-                    d.sell_open as f64 * option_margin(&quote, last_price, underlying_last_price);
+                    d.sell_open as f64 * option_margin(quote, last_price, underlying_last_price);
             } else {
                 c.margin_short = d.sell_open as f64 * future_margin;
                 c.position_profit_short =
@@ -1261,7 +1452,7 @@ impl SimLedger {
             if quote.is_option() {
                 c.market_value_short = pre_last_price * d.buy_close as f64 * multiple;
                 c.margin_short = -d.buy_close as f64
-                    * option_margin(&quote, pre_last_price, pre_underlying_last_price);
+                    * option_margin(quote, pre_last_price, pre_underlying_last_price);
             } else {
                 c.margin_short = -d.buy_close as f64 * future_margin;
                 c.position_profit_short = -position.position_profit_short
@@ -1274,7 +1465,7 @@ impl SimLedger {
             c.float_profit_short =
                 (pre_last_price - last_price) * position.volume_short as f64 * multiple;
             if quote.is_option() {
-                c.margin_short = option_margin(&quote, last_price, underlying_last_price)
+                c.margin_short = option_margin(quote, last_price, underlying_last_price)
                     * position.volume_short as f64
                     - position.margin_short;
                 c.market_value_long =
@@ -1295,6 +1486,7 @@ impl SimLedger {
         }
         adjust_position(multiple, position, &c);
         self.adjust_account_by_position(
+            symbol,
             c.float_profit_long + c.float_profit_short,
             c.position_profit_long + c.position_profit_short,
             c.market_value_long + c.market_value_short,
@@ -1313,6 +1505,7 @@ impl SimLedger {
 
     fn adjust_account_by_position(
         &mut self,
+        symbol: &Symbol,
         float_profit: f64,
         position_profit: f64,
         market_value: f64,
@@ -1323,6 +1516,22 @@ impl SimLedger {
             a.position_profit += position_profit;
             a.market_value += market_value;
             a.balance += position_profit + market_value;
+        }
+        let margin = self.total_margin(symbol);
+        let a = &mut self.state.account;
+        a.margin = margin;
+        a.available = a.balance - a.margin - a.frozen_margin - a.frozen_premium - a.market_value;
+        a.risk_ratio = a.margin / a.balance;
+    }
+
+    fn total_margin(&self, symbol: &Symbol) -> f64 {
+        if let [position] = self.state.positions.as_slice() {
+            let quote = &self.state.quotes[symbol];
+            return if class_name(&quote.ins_class) == "FUTURE" && !quote.product_id.is_empty() {
+                py_max(0.0 + position.margin_long, 0.0 + position.margin_short)
+            } else {
+                0.0 + position.margin
+            };
         }
         let mut product_margins: Vec<(String, f64, f64)> = Vec::new();
         let mut other_margin = 0.0;
@@ -1354,10 +1563,7 @@ impl SimLedger {
         let sum = product_margins
             .iter()
             .fold(0.0, |acc, (_, long, short)| acc + py_max(*long, *short));
-        let a = &mut self.state.account;
-        a.margin = other_margin + sum;
-        a.available = a.balance - a.margin - a.frozen_margin - a.frozen_premium - a.market_value;
-        a.risk_ratio = a.margin / a.balance;
+        other_margin + sum
     }
 
     fn adjust_account_by_order(&mut self, frozen_margin: f64, frozen_premium: f64) {
@@ -1621,6 +1827,35 @@ pub fn sim_stat(
     trade_log: &std::collections::BTreeMap<crate::model::TradingDay, SimDayLog>,
     volume_multiple: &dyn Fn(&Symbol) -> i64,
 ) -> Option<SimStat> {
+    let trades: Vec<_> = trade_log
+        .values()
+        .flat_map(|d| &d.trades)
+        .map(|t| StatTrade {
+            exchange_id: &t.exchange_id,
+            instrument_id: &t.instrument_id,
+            direction: &t.direction,
+            offset: &t.offset,
+            volume: t.volume,
+            price: t.price,
+        })
+        .collect();
+    stat_with_trades(trade_log, volume_multiple, &trades)
+}
+
+pub(crate) struct StatTrade<'a> {
+    pub exchange_id: &'a str,
+    pub instrument_id: &'a str,
+    pub direction: &'a str,
+    pub offset: &'a str,
+    pub volume: i64,
+    pub price: f64,
+}
+
+pub(crate) fn stat_with_trades(
+    trade_log: &std::collections::BTreeMap<crate::model::TradingDay, SimDayLog>,
+    volume_multiple: &dyn Fn(&Symbol) -> i64,
+    trades: &[StatTrade<'_>],
+) -> Option<SimStat> {
     let (first, last) = (trade_log.iter().next()?, trade_log.iter().next_back()?);
     let n = trade_log.len();
     let init_balance = first.1.account.pre_balance;
@@ -1672,8 +1907,7 @@ pub fn sim_stat(
     } else {
         f64::INFINITY
     };
-    let trades: Vec<&SimTrade> = trade_log.values().flat_map(|d| d.trades.iter()).collect();
-    let is_open = |t: &SimTrade| t.offset == "OPEN";
+    let is_open = |t: &StatTrade<'_>| t.offset == "OPEN";
     let commissions: Vec<f64> = trade_log.values().map(|d| d.account.commission).collect();
     let risk: Vec<f64> = trade_log.values().map(|d| d.account.risk_ratio).collect();
     let mut stat = SimStat {
@@ -1706,50 +1940,53 @@ pub fn sim_stat(
         winning_rate: 0.0,
         profit_loss_ratio: 0.0,
     };
-    trades_stat(&trades, volume_multiple, &mut stat);
+    trades_stat(trades, volume_multiple, &mut stat);
     Some(stat)
 }
 
-fn trades_stat(trades: &[&SimTrade], volume_multiple: &dyn Fn(&Symbol) -> i64, stat: &mut SimStat) {
-    let mut lots = Vec::new();
-    for t in trades {
-        let symbol = format!("{}.{}", t.exchange_id, t.instrument_id);
-        let offset = if t.offset == "CLOSETODAY" {
-            "CLOSE"
-        } else {
-            t.offset.as_str()
-        };
-        for _ in 0..t.volume {
-            lots.push((symbol.clone(), t.direction.as_str(), offset, t.price));
-        }
-    }
-    let mut symbols: Vec<&str> = Vec::new();
-    for (s, ..) in &lots {
-        if !symbols.contains(&s.as_str()) {
-            symbols.push(s);
+fn trades_stat(
+    trades: &[StatTrade<'_>],
+    volume_multiple: &dyn Fn(&Symbol) -> i64,
+    stat: &mut SimStat,
+) {
+    let mut symbols = Vec::new();
+    for t in trades.iter().filter(|t| t.volume > 0) {
+        let key = (t.exchange_id, t.instrument_id);
+        if !symbols.contains(&key) {
+            symbols.push(key);
         }
     }
     let (mut profit_volumes, mut loss_volumes, mut profit_value, mut loss_value) =
         (0i64, 0i64, 0.0, 0.0);
-    for symbol in symbols {
-        let multiple =
-            volume_multiple(&Symbol::new(symbol).expect("成交来自合法的合约代码")) as f64;
+    for (exchange, contract) in symbols {
+        let symbol = Symbol::new(format!("{exchange}.{contract}")).expect("成交来自合法的合约代码");
+        let multiple = volume_multiple(&symbol) as f64;
         for (direction, opposite, sign) in [("BUY", "SELL", 1.0), ("SELL", "BUY", -1.0)] {
-            let prices = |dir: &str, offset: &str| -> Vec<f64> {
-                lots.iter()
-                    .filter(|l| l.0 == symbol && l.1 == dir && l.2 == offset)
-                    .map(|l| l.3)
-                    .collect()
+            let prices = |dir: &'static str, opening| {
+                trades
+                    .iter()
+                    .filter(move |t| {
+                        t.exchange_id == exchange
+                            && t.instrument_id == contract
+                            && t.direction == dir
+                            && if opening {
+                                t.offset == "OPEN"
+                            } else {
+                                matches!(t.offset, "CLOSE" | "CLOSETODAY")
+                            }
+                    })
+                    .flat_map(|t| std::iter::repeat_n(t.price, t.volume.max(0) as usize))
             };
-            let open = prices(direction, "OPEN");
-            let close = prices(opposite, "CLOSE");
-            let profit: Vec<f64> = close
-                .iter()
-                .zip(&open)
-                .map(|(c, o)| (c - o) * sign)
-                .collect();
-            let gains: Vec<f64> = profit.iter().copied().filter(|p| *p >= 0.0).collect();
-            let losses: Vec<f64> = profit.iter().copied().filter(|p| *p < 0.0).collect();
+            let mut gains = Vec::new();
+            let mut losses = Vec::new();
+            for (close, open) in prices(opposite, false).zip(prices(direction, true)) {
+                let pnl = (close - open) * sign;
+                if pnl >= 0.0 {
+                    gains.push(pnl);
+                } else if pnl < 0.0 {
+                    losses.push(pnl);
+                }
+            }
             profit_volumes += gains.len() as i64;
             loss_volumes += losses.len() as i64;
             profit_value += numpy_sum(&gains) * multiple;
@@ -1800,7 +2037,10 @@ pub(crate) struct SimEntry {
     pub(crate) symbol: Symbol,
     pub(crate) ready: bool,
     pub(crate) queue: std::collections::VecDeque<SimCommand>,
+    pub(crate) index_costs: Option<SimCosts>,
 }
+
+pub(crate) type SimCosts = (Option<f64>, Option<f64>);
 
 #[derive(Clone, Debug)]
 pub(crate) struct DriverState {
@@ -1943,9 +2183,51 @@ impl SimDriver {
             return None;
         }
         let (output, log) = self.ledger.settle();
-        let day = crate::core::trading_day(self.state.trading_day_end_ns);
+        let day = self.trading_day();
         self.records.insert_day(day, log);
         Some(output)
+    }
+
+    pub(crate) fn trading_day(&self) -> crate::model::TradingDay {
+        crate::core::trading_day(self.state.trading_day_end_ns)
+    }
+
+    pub(crate) fn update_book_only(
+        &mut self,
+        symbol: &Symbol,
+        ns: i64,
+        last: f64,
+        book: (f64, f64),
+    ) -> bool {
+        if self.state.current_ns > self.state.trading_day_end_ns
+            || !self.ledger.book(symbol).is_empty()
+        {
+            return false;
+        }
+        let [position] = self.ledger.state.positions.as_slice() else {
+            return false;
+        };
+        let margin = self.ledger.margin_per_lot(symbol);
+        if position.exchange_id != symbol.exchange_id()
+            || position.instrument_id != symbol.instrument_id()
+            || position.last_price.to_bits() != last.to_bits()
+            || !margin.is_finite()
+            || margin.to_bits() != position.future_margin.to_bits()
+        {
+            return false;
+        }
+        let Some(q) = self.ledger.state.quotes.get_mut(symbol) else {
+            return false;
+        };
+        if !matches!(class_name(&q.ins_class), "INDEX" | "FUTURE")
+            || q.datetime_ns != Some(ns)
+            || q.last_price.to_bits() != last.to_bits()
+        {
+            return false;
+        }
+        q.ask_price1 = book.0;
+        q.bid_price1 = book.1;
+        true
     }
 
     pub(crate) fn join(&mut self, symbol: &Symbol) -> bool {
@@ -1956,6 +2238,7 @@ impl SimDriver {
             symbol: symbol.clone(),
             ready: false,
             queue: Default::default(),
+            index_costs: None,
         });
         true
     }
@@ -2069,6 +2352,10 @@ impl SimControl<'_> {
             .expect("SimControl 只为本地模拟账户建立")
     }
 
+    fn index_costs(&self, symbol: &Symbol) -> Option<SimCosts> {
+        self.driver().entry(symbol).and_then(|e| e.index_costs)
+    }
+
     pub fn set_commission(
         &mut self,
         symbol: &Symbol,
@@ -2089,12 +2376,16 @@ impl SimControl<'_> {
     }
 
     pub fn commission(&self, symbol: &Symbol) -> Option<f64> {
-        let quote = self.core.sim_quote_published(symbol);
+        let quote = self
+            .core
+            .sim_quote_published(symbol, self.index_costs(symbol));
         Some(self.driver().ledger.commission_for(symbol, quote.as_ref())).filter(|v| !v.is_nan())
     }
 
     pub fn margin(&self, symbol: &Symbol) -> Option<f64> {
-        let quote = self.core.sim_quote_published(symbol);
+        let quote = self
+            .core
+            .sim_quote_published(symbol, self.index_costs(symbol));
         Some(self.driver().ledger.margin_for(symbol, quote.as_ref())).filter(|v| !v.is_nan())
     }
 
