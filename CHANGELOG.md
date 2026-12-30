@@ -1,6 +1,5 @@
 # 更新记录
 
-格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
 ## 0.3.2 - 2026-12-30
 

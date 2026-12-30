@@ -124,7 +124,6 @@ while let Some(notice) = events.next_event().await? {
 - `Session::offline` 用本地快照（`OfflineCase`）代替天勤的行情服务做回测，不联网、不登录。快照可以用 tqsdk-rs-pyo3 的 `tqsdk_rs.ext.prepare_case` 从 DataFrame 或 Parquet 生成。
 - `replay_orders` 在快照上按事先给定的委托和撤单指令回测一个合约，撮合、手续费和结算与本地模拟账户相同，适合信号不依赖账户回报的策略。
 
-2026-12-30 用 ssquant 的 25 个市场、2021-01-04 至 2026-12-25 的一分钟线（13,001,400 根）和 8,109,132 笔市价指令测试，经 tqsdk-rs-pyo3 的 `ext.replay_orders` 逐个市场回放，合计 11.3 秒，含快照加载、校验和结果表转换。委托与成交按归档结果逐笔核对，成交均价误差不超过 1e-6，逐日余额误差不超过 0.01 元。这组数字测于 0.3.2 定稿前的候选版本，定稿后没有重跑；它也不代表逐轮策略的速度。
 
 ## tqsdk-rs-pyo3
 
